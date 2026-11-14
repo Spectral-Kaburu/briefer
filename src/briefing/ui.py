@@ -32,6 +32,7 @@ from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.text import Text
 
+from briefing.fetch.errors import ErrorClass
 from briefing.fetch.router import Method
 from briefing.inquiry import Answer, EvidenceSource, Notice
 from briefing.knowledge.base import strip_control_chars
@@ -243,6 +244,16 @@ def answer_card(answer: Answer, *, plain: bool = False) -> Panel | None:
     return _frame(Group(*lines))
 
 
+def _local_down(answer: Answer) -> bool:
+    """True when any page in the run could not reach the local Firecrawl.
+
+    Derived per page rather than carried as a run-level flag: the engine no
+    longer builds a `Report`, but every source still names the `ErrorClass` that
+    stopped it, and that is the same fact.
+    """
+    return any(s.error_class is ErrorClass.LOCAL_DOWN for s in answer.sources)
+
+
 def _stats_line(answer: Answer) -> str:
     """The first footer line: found, extracted (by method), snippet-only, whitelist, timings."""
     sources = answer.sources
@@ -260,6 +271,8 @@ def _stats_line(answer: Answer) -> str:
             f"{_one_line(domain)}: {_one_line(reason)}" for domain, reason in answer.whitelisted
         )
         parts.append(f"whitelist +{len(answer.whitelisted)} ({listed})")
+    if _local_down(answer):
+        parts.append("local Firecrawl is not running (docker compose up -d)")
     parts.extend(
         f"{stage} {answer.timings[stage]:.1f}s"
         for stage in ("search", "fetch", "model")
