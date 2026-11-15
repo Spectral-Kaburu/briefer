@@ -613,7 +613,8 @@ def test_close_is_idempotent_and_the_context_manager_closes_the_live_block() -> 
     ui.close()
 
 
-def test_plain_mode_switches_colour_off_on_the_console() -> None:
+def test_plain_mode_switches_colour_off_on_the_console(monkeypatch: t.Any) -> None:
+    monkeypatch.delenv("NO_COLOR", raising=False)
     console = _console()
     UI(console, plain=True)
     assert console.no_color is True

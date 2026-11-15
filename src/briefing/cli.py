@@ -194,6 +194,7 @@ async def _inquire_command(
     web: bool = False,
     plain: bool | None = None,
     json_out: bool = False,
+    deadline: float | None = None,
     on_progress: t.Callable[[str, str], None] | None = None,
     on_source: t.Callable[[EvidenceSource], None] | None = None,
     on_partial: t.Callable[[Answer], None] | None = None,
@@ -294,7 +295,7 @@ async def _inquire_command(
         "model": model,
         "pages": pages,
         "per_url_s": loaded.timeouts.per_url_s,
-        "deadline_s": loaded.ask.deadline_s,
+        "deadline_s": deadline if deadline is not None else loaded.ask.deadline_s,
         "concurrency": loaded.firecrawl.local.concurrency,
         "max_source_chars": loaded.ask.max_source_chars,
         "max_total_chars": loaded.ask.max_total_chars,
@@ -323,12 +324,15 @@ def _ask_impl(
     no_api: bool = False,
     no_knowledge: bool = False,
     config: str | None = None,
+    deadline: float | None = None,
+    loaded: Config | None = None,
     on_progress: t.Callable[[str, str], None] | None = None,
     on_source: t.Callable[[EvidenceSource], None] | None = None,
     on_partial: t.Callable[[Answer], None] | None = None,
 ) -> Answer:
     """Build collaborators and call inquire with ASK profile."""
-    loaded = _load(config)
+    if loaded is None:
+        loaded = _load(config)
     return _inquire_command(
         profile=ASK,
         query=query,
@@ -339,6 +343,7 @@ def _ask_impl(
         no_knowledge=no_knowledge,
         news=news,
         web=web,
+        deadline=deadline,
         on_progress=on_progress,
         on_source=on_source,
         on_partial=on_partial,
@@ -358,6 +363,7 @@ def _ask(
     web: bool = False,
     no_api: bool = False,
     no_knowledge: bool = False,
+    deadline: float | None = None,
     json_out: bool = False,
     plain: bool | None = None,
     config: str | None = None,
@@ -378,15 +384,30 @@ def _ask(
                     no_api=no_api,
                     no_knowledge=no_knowledge,
                     config=config,
+                    deadline=deadline,
                 )
             )
         except NoSearchResultsError as exc:
             _fail(exc.message, exc.hint)
+        except KeyboardInterrupt:  # pragma: no cover - interactive only
+            _fail("Interrupted.", "Run the same command again; partial results were not saved.")
+        searcher = _LAST_BUILT.get("searcher")
+        mode = searcher.mode_for(query) if searcher is not None else None
+        LOG.info(
+            "ask %r via %s search: %d results, %d read ok, %.1fs",
+            query,
+            mode or "auto",
+            result.found,
+            sum(1 for s in result.sources if s.ok),
+            sum(result.timings.values()) if result.timings else 0.0,
+        )
         typer.echo(json.dumps(result.as_dict(), indent=2))
         return
 
     # A display is present: give it the live per-page lines and the provisional
     # answer. `--plain` still renders, just without decoration, so it counts.
+    # But `--plain` or a piped run means no provisional answer should be shown
+    # (it would print twice: provisional then final).
     with UI(plain=plain) as ui:
         ui.begin(query, ASK, _mode_for(news, web))
         try:
@@ -400,15 +421,30 @@ def _ask(
                     no_api=no_api,
                     no_knowledge=no_knowledge,
                     config=config,
+                    deadline=deadline,
                     on_progress=ui.on_progress,
                     on_source=ui.on_source,
-                    on_partial=ui.on_partial,
+                    on_partial=ui.on_partial if not ui.plain else None,
                 )
             )
         except NoSearchResultsError as exc:
             ui.close()
             _fail(exc.message, exc.hint)
+        except KeyboardInterrupt:  # pragma: no cover - interactive only
+            ui.close()
+            _fail("Interrupted.", "Run the same command again; partial results were not saved.")
         ui.show(result)
+
+    searcher = _LAST_BUILT.get("searcher")
+    mode = searcher.mode_for(query) if searcher is not None else None
+    LOG.info(
+        "ask %r via %s search: %d results, %d read ok, %.1fs",
+        query,
+        mode or "auto",
+        result.found,
+        sum(1 for s in result.sources if s.ok),
+        sum(result.timings.values()) if result.timings else 0.0,
+    )
 
 
 def _STATE_DIR() -> Path:
@@ -435,12 +471,13 @@ def _configure_logging(loaded: Config, verbose: bool) -> None:
     """
     firecrawl_key = resolve_api_key(loaded, os.environ)
     gemini_key = resolve_gemini_key(loaded, os.environ)
+    openai_key = resolve_openai_key(loaded, os.environ)
     # Stack Exchange key: read from env at call time (knowledge adapter pattern)
     stackexchange_key = os.environ.get(loaded.knowledge.stackexchange_key_env, "") or None
     configure_logging(
         log_file=loaded.paths.log_file,
         verbose=verbose,
-        secrets=[k for k in (firecrawl_key, gemini_key, stackexchange_key) if k],
+        secrets=[k for k in (firecrawl_key, gemini_key, openai_key, stackexchange_key) if k],
     )
 
 
@@ -478,6 +515,9 @@ def main(
         "--no-knowledge",
         help="Disable knowledge source adapters (Wikipedia, Stack Exchange).",
     ),
+    deadline: float | None = typer.Option(
+        None, "--deadline", help="Override the deadline from config (seconds)."
+    ),
 ) -> None:
     """Research the web, or manage a briefing run."""
     # Check for mutually exclusive shorthand and subcommand (decision D12)
@@ -501,7 +541,7 @@ def main(
         raise typer.Exit()
     if ask_query is not None:
         # Ask mode shorthand: -a, --ask, or --instant
-        _ask(ask_query, no_knowledge=no_knowledge)
+        _ask(ask_query, no_knowledge=no_knowledge, deadline=deadline)
         raise typer.Exit()
     if ctx.invoked_subcommand is None:
         # `no_args_is_help` handles a bare `briefing`; reaching here means the
@@ -567,6 +607,9 @@ def ask(
     news: bool = typer.Option(False, "--news", help="Force news search mode."),
     web: bool = typer.Option(False, "--web", help="Force web search mode."),
     no_api: bool = typer.Option(False, "--no-api", help="Never call the Firecrawl API."),
+    deadline: float | None = typer.Option(
+        None, "--deadline", help="Override the deadline from config (seconds)."
+    ),
     no_knowledge: bool = typer.Option(
         False, "--no-knowledge", help="Disable knowledge source adapters."
     ),
@@ -596,6 +639,7 @@ def ask(
         news=news,
         web=web,
         no_api=no_api,
+        deadline=deadline,
         no_knowledge=no_knowledge,
         json_out=json_out,
         plain=plain,
@@ -804,11 +848,14 @@ def _research_json(answer: Answer) -> dict[str, t.Any]:
     `notices` are the engine's additions, absent-with-a-null where they do not
     apply rather than silently dropped.
     """
+    # Filter out knowledge sources (Wiki, SO) from results since `found` doesn't count them
+    web_sources = [s for s in answer.sources if s.method not in (Method.WIKI, Method.SO)]
     payload: dict[str, t.Any] = {
         "found": answer.found,
         "succeeded": sum(1 for s in answer.sources if s.ok),
         "elapsed_s": sum(answer.timings.values()) if answer.timings else 0.0,
         "whitelisted": [[domain, reason] for domain, reason in answer.whitelisted],
+        "used_llm": answer.used_llm,
         "results": [
             {
                 "rank": source.number,
@@ -826,12 +873,22 @@ def _research_json(answer: Answer) -> dict[str, t.Any]:
                 # SPEC section 4's reason, so a consumer sees what the terminal
                 # sees rather than inferring it from `method` alone.
                 "warning": source.warning,
+                "license": source.license,
+                "author": source.author,
             }
-            for source in answer.sources
+            for source in web_sources
         ],
         **answer.diagnostics(),
     }
-    payload["answer"] = answer.text
+    # Distinguish: when used_llm is True, answer.text is the model's answer.
+    # When False, answer.text is the passages fallback and the consumer should
+    # know the model was not invoked.
+    if answer.used_llm:
+        payload["answer"] = answer.text
+        payload["passages"] = None
+    else:
+        payload["answer"] = None
+        payload["passages"] = answer.text
     return payload
 
 
@@ -916,7 +973,7 @@ def _research(
                     json_out=json_out,
                     on_progress=ui.on_progress,
                     on_source=ui.on_source,
-                    on_partial=ui.on_partial,
+                    on_partial=ui.on_partial if not ui.plain else None,
                 )
             )
         except NoSearchResultsError as exc:

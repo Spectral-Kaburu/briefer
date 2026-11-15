@@ -139,11 +139,16 @@ class WikipediaAdapter(KnowledgeSource):
             if not canonical_url.startswith("https://en.wikipedia.org/"):
                 canonical_url = url
 
+            # Use normalized host of the canonical URL for deduplication consistency
+            from briefing.whitelist import normalize_host
+
+            domain = normalize_host(canonical_url)
+
             return Passage(
                 text=strip_control_chars(extract),
                 title=page_title,
                 url=canonical_url,
-                domain="wikipedia.org",
+                domain=domain,
                 license="CC BY-SA 4.0",
                 author="Wikipedia contributors",
             )

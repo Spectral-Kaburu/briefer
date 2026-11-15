@@ -204,12 +204,18 @@ class StackExchangeAdapter(KnowledgeSource):
             return None
 
         author = answer.get("owner", {}).get("display_name", "")
+        url = question.get("link", "")
+
+        # Use normalized host of the URL for deduplication consistency
+        from briefing.whitelist import normalize_host
+
+        domain = normalize_host(url)
 
         return Passage(
             text=strip_control_chars(answer_text),
             title=title,
-            url=question.get("link", ""),
-            domain="stackoverflow.com",
+            url=url,
+            domain=domain,
             license="CC BY-SA 4.0",
             author=author,
         )

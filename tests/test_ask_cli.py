@@ -67,6 +67,30 @@ def test_ask_shorthand_works(monkeypatch: t.Any, tmp_path: t.Any) -> None:
     assert "1" in result.stdout  # source number
 
 
+def test_ask_shorthand_deadline_flag_is_passed_through(monkeypatch: t.Any, tmp_path: t.Any) -> None:
+    """The --deadline flag should work with the -a shorthand."""
+    monkeypatch.setattr(cli_module, "_STATE_DIR", lambda: tmp_path)
+
+    received_params: dict[str, t.Any] = {}
+
+    async def fake_ask(*args: t.Any, deadline: float | None = None, **kwargs: t.Any) -> Answer:
+        received_params["deadline"] = deadline
+        return Answer(
+            question="test",
+            text="test",
+            used_llm=False,
+            sources=[],
+            timings={},
+            warnings=[],
+        )
+
+    monkeypatch.setattr(cli_module, "_ASK", fake_ask)
+
+    result = runner.invoke(cli_module.app, ["-a", "test question", "--deadline", "15.0"])
+    assert result.exit_code == 0, result.stderr
+    assert received_params.get("deadline") == 15.0
+
+
 def test_ask_subcommand_works(monkeypatch: t.Any, tmp_path: t.Any) -> None:
     """The `briefing ask` subcommand should work."""
     monkeypatch.setattr(cli_module, "_STATE_DIR", lambda: tmp_path)
@@ -257,6 +281,29 @@ def test_ask_no_api_flag_sets_no_api(monkeypatch: t.Any, tmp_path: t.Any) -> Non
 
     runner.invoke(cli_module.app, ["ask", "test", "--no-api"])
     assert received_params.get("no_api") is True
+
+
+def test_ask_deadline_flag_is_passed_through(monkeypatch: t.Any, tmp_path: t.Any) -> None:
+    """The --deadline flag should be passed through to _ASK."""
+    monkeypatch.setattr(cli_module, "_STATE_DIR", lambda: tmp_path)
+
+    received_params: dict[str, t.Any] = {}
+
+    async def fake_ask(*args: t.Any, deadline: float | None = None, **kwargs: t.Any) -> Answer:
+        received_params["deadline"] = deadline
+        return Answer(
+            question="test",
+            text="test",
+            used_llm=False,
+            sources=[],
+            timings={},
+            warnings=[],
+        )
+
+    monkeypatch.setattr(cli_module, "_ASK", fake_ask)
+
+    runner.invoke(cli_module.app, ["ask", "test", "--deadline", "5.0"])
+    assert received_params.get("deadline") == 5.0
 
 
 def test_ask_json_flag_sets_json_output(monkeypatch: t.Any, tmp_path: t.Any) -> None:

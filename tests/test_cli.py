@@ -217,10 +217,15 @@ def test_json_carries_the_answer(monkeypatch: t.Any) -> None:
 
 
 def test_json_carries_the_answer_even_without_a_model(monkeypatch: t.Any) -> None:
-    """The answer field is always present now: the engine's output, not a flag's."""
-    _configure(_answer(text="", used_llm=False), monkeypatch)
+    """The answer field is always present now: the engine's output, not a flag's.
+    When used_llm is False, answer is None and passages holds the text.
+    """
+    _configure(_answer(text="fallback text", used_llm=False), monkeypatch)
     result = runner.invoke(app, ["research", "bank rate", "--json"])
-    assert json.loads(result.stdout)["answer"] == ""
+    payload = json.loads(result.stdout)
+    assert payload["answer"] is None
+    assert payload["passages"] == "fallback text"
+    assert payload["used_llm"] is False
 
 
 def test_llm_flags_still_warn_when_no_key_is_missing(monkeypatch: t.Any) -> None:

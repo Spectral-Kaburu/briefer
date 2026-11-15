@@ -338,7 +338,7 @@ class TestWikipediaAdapter:
 
             result = _async_adapter_lookup(adapter, "test")
             assert result[0].license == "CC BY-SA 4.0"
-            assert result[0].domain == "wikipedia.org"
+            assert result[0].domain == "en.wikipedia.org"
 
     def test_non_wikipedia_url_dropped(self, adapter: WikipediaAdapter) -> None:
         """URL from non-Wikipedia host is dropped."""

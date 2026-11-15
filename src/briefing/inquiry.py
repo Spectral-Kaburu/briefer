@@ -471,7 +471,9 @@ def _excerpt(text: str, limit: int, query: str) -> str:
     is not a budget, and a page that overflows it all the same is what the notice
     is for.
     """
-    marker = "\n\n[…]\n\n"
+    # Marker is inserted BETWEEN paragraphs (replacing the normal \n\n join).
+    # It must not add extra blank lines: the join supplies one \n\n before and after.
+    marker = "[…]\n\n"
     tail = "\n\n[…]"
     window = max(limit // 4, 200)
     paragraphs = [piece for p in text.split("\n\n") if p.strip() for piece in _windows(p, window)]
@@ -498,7 +500,11 @@ def _excerpt(text: str, limit: int, query: str) -> str:
     # Then the paragraphs that answer the question, best first, until the budget
     # for the joins between them runs out.
     for index in ranked:
-        cost = len(paragraphs[index]) + len(marker)
+        # Cost depends on whether this paragraph will be adjacent to an already-chosen
+        # one in the final sorted output. Adjacent = just the join separator (2 chars).
+        # Non-adjacent = join (2) + marker (5) = 7 chars.
+        is_adjacent = (index - 1) in chosen or (index + 1) in chosen
+        cost = len(paragraphs[index]) + (2 if is_adjacent else 7)
         if used + cost > limit:
             continue
         chosen.add(index)
@@ -650,12 +656,16 @@ def select_hits(
     excluded_hosts: set[str] | None = None,
 ) -> list[SearchResult]:
     """The hits to read: one per host (ask) or every distinct URL (research), up to `pages`."""
+    excluded = excluded_hosts or set()
     if one_per_host:
-        return _select_one_per_host(hits, pages or len(hits), excluded_hosts)
+        return _select_one_per_host(hits, pages or len(hits), excluded)
     seen: set[str] = set()
     chosen: list[SearchResult] = []
     for hit in hits:
-        if hit.url and hit.url not in seen:  # two hits on one page would be read twice
+        if hit.url and hit.url not in seen:
+            host = normalize_host(hit.url)
+            if host and host in excluded:
+                continue
             seen.add(hit.url)
             chosen.append(hit)
     return chosen[:pages] if pages else chosen
@@ -881,29 +891,15 @@ async def inquire(
         if on_progress is not None:
             _notify(on_progress, (stage, detail))
 
-    # 1. Search and knowledge lookups, concurrently, under one bound.
+    # 1. Search and knowledge lookups. Wait for search first (it gates page
+    # selection), then give knowledge adapters a short separate bound so a
+    # hung adapter cannot delay the search or the fetch phase.
     names = choose_sources(query) if (profile.knowledge and knowledge_enabled) else []
     started = time.monotonic()
     emit("search")
-    adapter_tasks = [
-        asyncio.create_task(adapter.lookup(query, limit=1))
-        for adapter in knowledge_adapters or []
-        if adapter.name.upper() in names
-    ]
     search_task = asyncio.create_task(search(query))
-    done, pending = await asyncio.wait([*adapter_tasks, search_task], timeout=search_timeout_s)
+    done, pending = await asyncio.wait([search_task], timeout=search_timeout_s)
     await _cancel_all(pending)
-
-    knowledge: list[Passage] = []
-    for task in adapter_tasks:
-        if task in done:
-            try:
-                found = task.result()
-            except Exception:
-                logger.debug("knowledge adapter failed", exc_info=True)
-                continue
-            if isinstance(found, list):
-                knowledge.extend(found[:1])  # at most one passage per adapter
 
     hits: list[SearchResult] = []
     if search_task in done:
@@ -925,6 +921,30 @@ async def inquire(
             "Try a different query or check your network connection.",
         )
 
+    # Knowledge adapters: run concurrently with a short separate timeout
+    # so they don't block page selection or fetching.
+    adapter_tasks = [
+        asyncio.create_task(adapter.lookup(query, limit=1))
+        for adapter in knowledge_adapters or []
+        if adapter.name.upper() in names
+    ]
+    if adapter_tasks:
+        adapter_timeout = min(5.0, search_timeout_s)  # short bound for adapters
+        adapter_done, adapter_pending = await asyncio.wait(adapter_tasks, timeout=adapter_timeout)
+        await _cancel_all(adapter_pending)
+
+        knowledge: list[Passage] = []
+        for task in adapter_tasks:
+            if task in adapter_done:
+                try:
+                    found = task.result()
+                except Exception:
+                    logger.debug("knowledge adapter failed", exc_info=True)
+                    continue
+                if isinstance(found, list):
+                    knowledge.extend(found[:1])  # at most one passage per adapter
+    else:
+        knowledge = []
     # 2. Pick the pages.
     knowledge_hosts = {p.domain for p in knowledge if p.domain}
     selected = select_hits(
@@ -1033,10 +1053,14 @@ async def inquire(
         else None
     )
     provisional_answer: Answer | None = None
+    provisional_emitted = False  # tracks whether we've shown a provisional answer
 
     def partial_ready() -> bool:
         """True once, when the soft deadline has passed and pages are still loading."""
         return on_partial is not None and soft_at is not None and pending_tasks
+
+    def has_usable_sources(sources: list[EvidenceSource]) -> bool:
+        return any(s.body or s.text for s in sources)
 
     try:
         while pending_tasks:
@@ -1047,24 +1071,71 @@ async def inquire(
             for task in finished:
                 try:
                     source = task.result()
-                except Exception:
+                except BaseException as exc:
+                    # `_read_page` catches everything it expects (see line 724-736);
+                    # a bug in it must still cost one page, never the run. But we must not
+                    # drop the page entirely — create a source that records the failure
+                    # so the card and JSON show what happened. We catch BaseException
+                    # because we also want to handle CancelledError if a task is
+                    # cancelled mid-run; KeyboardInterrupt and SystemExit are re-raised
+                    # below.
+                    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                        raise
                     # `_read_page` catches everything it expects; a bug in it must
-                    # still cost one page, never the run.
-                    logger.warning("reading %s failed", tasks[task].url, exc_info=True)
+                    # still cost one page, never the run. But we must not drop the
+                    # page entirely — create a source that records the failure so the
+                    # card and JSON show what happened.
+                    hit = tasks[task]
+                    ready.append(
+                        EvidenceSource(
+                            number=len(evidence) + len(ready) + 1,
+                            source=hit.title or "",
+                            domain=normalize_host(hit.url),
+                            title=hit.title or "",
+                            url=hit.url or "",
+                            method=Method.SNIPPET,
+                            text="",
+                            snippet=hit.snippet or "",
+                            body=hit.snippet or "",
+                            heading=hit.title or "",
+                            ok=False,
+                            error_class=ErrorClass.DEAD,
+                            warning=f"task failed: {type(exc).__name__}: {exc}",
+                            age=getattr(hit, "age", "") or "",
+                            outlet=getattr(hit, "source", "") or "",
+                        )
+                    )
                     continue
                 ready.append(source)
                 emit("fetched", source.domain)
                 _notify(on_source, source)
+
             if partial_ready() and time.monotonic() >= soft_at:
-                soft_at = None  # decided once: either show what is ready, or keep waiting
                 usable = [*evidence, *ready]
-                if any(s.body or s.text for s in usable):
+                if has_usable_sources(usable):
                     waiting = [normalize_host(tasks[task].url) for task in pending_tasks]
                     timings["fetch"] = time.monotonic() - fetch_started
                     provisional_answer = await make_answer(
                         usable, provisional=True, pending_hosts=waiting
                     )
                     _notify(on_partial, provisional_answer)
+                    provisional_emitted = True
+                # Whether we emitted or not, clear the deadline so we don't spin.
+                # If nothing was usable, we'll re-arm below when the first usable source arrives.
+                soft_at = None
+
+            # Re-arm: if the deadline passed with nothing usable, but now a page
+            # has finished and provided usable content, fire a provisional shortly.
+            if (
+                not provisional_emitted
+                and soft_at is None
+                and on_partial is not None
+                and model is not None
+                and pending_tasks
+                and has_usable_sources([*evidence, *ready])
+            ):
+                soft_at = time.monotonic() + 0.5  # brief delay to batch if multiple arrive
+                provisional_emitted = True  # only re-arm once
     finally:
         await _cancel_all(pending_tasks)  # only anything left if the run itself was cancelled
 
@@ -1080,8 +1151,10 @@ async def inquire(
     if provisional_answer is not None:
         shown = {source.number for source in provisional_answer.sources}
         late_reading = [s for s in ready if s.number not in shown and (s.body or s.text)]
-        new_notices = len(provisional_answer.notices) != len(notices) + len(cut_notices)
-        if not late_reading and not new_notices:
+        # Only re-run the model if late pages brought new readable content.
+        # A provisional model failure or invented citation added a notice, but that
+        # doesn't mean the *sources* changed — comparing sources avoids double-calling.
+        if not late_reading:
             return dataclasses.replace(
                 provisional_answer,
                 sources=sorted(everything, key=lambda s: s.number),
