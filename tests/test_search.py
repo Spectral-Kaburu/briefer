@@ -20,9 +20,12 @@ from ddgs.exceptions import RatelimitException, TimeoutException
 from briefing.fetch.local import FirecrawlSearch
 from briefing.search import (
     _NO_DATE,
+    DdgProvider,
     PreferredSite,
     Searcher,
+    SearchProviderChain,
     SearchResult,
+    SearxngProvider,
     _rerank_results,
     detect_mode,
     parse_age,
@@ -885,6 +888,342 @@ def test_pinned_results_promote_when_in_preferred_domains() -> None:
     # The pinned result from python.org should be first
     assert ranked[0].origin == "pinned"
     assert "python.org/pinned" in ranked[0].url
+
+
+# --- SearXNG Provider Tests ----------------------------------------------------
+
+
+class FakeSearxngResponse:
+    """Fake SearXNG JSON response."""
+
+    def __init__(
+        self,
+        results: list[dict[str, t.Any]] | None = None,
+        unresponsive_engines: list[list[str]] | None = None,
+        status_code: int = 200,
+    ):
+        self._results = results or []
+        self._unresponsive = unresponsive_engines or []
+        self.status_code = status_code
+
+    def json(self) -> dict[str, t.Any]:
+        return {
+            "results": self._results,
+            "unresponsive_engines": self._unresponsive,
+        }
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise httpx.HTTPStatusError(f"{self.status_code} error", request=None, response=self)
+
+
+class FakeHttpxClient:
+    """Fake httpx.AsyncClient for testing SearxngProvider."""
+
+    def __init__(self, response: FakeSearxngResponse | Exception | None = None):
+        self._response = response or FakeSearxngResponse()
+        self.last_params: dict[str, t.Any] | None = None
+
+    async def get(self, url: str, params: dict[str, t.Any] | None = None) -> FakeSearxngResponse:
+        self.last_params = params
+        if isinstance(self._response, Exception):
+            raise self._response
+        return self._response
+
+    async def aclose(self) -> None:
+        pass
+
+
+def test_searxng_provider_normalizes_results() -> None:
+    """SearxngProvider returns SearchResult with correct fields."""
+    searxng_results = [
+        {
+            "url": "https://example.com/page1",
+            "title": "Test Result 1",
+            "content": "This is a test snippet",
+            "engine": "duckduckgo",
+            "score": 1.0,
+        },
+        {
+            "url": "https://example.com/page2",
+            "title": "Test Result 2",
+            "snippet": "Another test snippet",
+            "engine": "brave",
+            "score": 0.8,
+        },
+    ]
+    fake_client = FakeHttpxClient(FakeSearxngResponse(results=searxng_results))
+    provider = SearxngProvider(base_url="http://localhost:8888", timeout_s=8.0, client=fake_client)
+
+    results = asyncio.run(provider.search("test query", n=5, categories=None))
+
+    assert len(results) == 2
+    assert results[0].title == "Test Result 1"
+    assert results[0].url == "https://example.com/page1"
+    assert results[0].snippet == "This is a test snippet"
+    assert results[0].origin == "searxng:duckduckgo"
+    assert results[0].score == 1.0
+    assert results[1].origin == "searxng:brave"
+    assert results[1].score == 0.8
+
+
+def test_searxng_provider_handles_missing_fields() -> None:
+    """SearxngProvider handles results with missing optional fields."""
+    searxng_results = [
+        {
+            "url": "https://example.com/page",
+            "title": "Minimal Result",
+            # No content/snippet, no engine, no score
+        },
+    ]
+    fake_client = FakeHttpxClient(FakeSearxngResponse(results=searxng_results))
+    provider = SearxngProvider(base_url="http://localhost:8888", timeout_s=8.0, client=fake_client)
+
+    results = asyncio.run(provider.search("test query", n=5, categories=None))
+
+    assert len(results) == 1
+    assert results[0].title == "Minimal Result"
+    assert results[0].url == "https://example.com/page"
+    assert results[0].snippet == ""
+    assert results[0].origin == "searxng:searxng"  # default engine
+    assert results[0].score == 1.0  # default score
+
+
+def test_searxng_provider_logs_unresponsive_engines(caplog: pytest.LogCaptureFixture) -> None:
+    """SearxngProvider logs unresponsive engines at WARNING."""
+    searxng_results = [{"url": "https://example.com/", "title": "OK", "content": "ok"}]
+    unresponsive = [["brave", "timeout"], ["duckduckgo", "timeout"]]
+    fake_client = FakeHttpxClient(
+        FakeSearxngResponse(results=searxng_results, unresponsive_engines=unresponsive)
+    )
+    provider = SearxngProvider(base_url="http://localhost:8888", timeout_s=8.0, client=fake_client)
+
+    with caplog.at_level(logging.WARNING, logger="briefing.search"):
+        results = asyncio.run(provider.search("test query", n=5, categories=None))
+
+    assert len(results) == 1
+    assert any("unresponsive engines" in r.message for r in caplog.records)
+    assert any("brave" in r.message and "duckduckgo" in r.message for r in caplog.records)
+
+
+def test_searxng_provider_handles_timeout(caplog: pytest.LogCaptureFixture) -> None:
+    """SearxngProvider returns empty list and logs on timeout."""
+    fake_client = FakeHttpxClient(httpx.TimeoutException("timeout"))
+    provider = SearxngProvider(base_url="http://localhost:8888", timeout_s=8.0, client=fake_client)
+
+    with caplog.at_level(logging.WARNING, logger="briefing.search"):
+        results = asyncio.run(provider.search("test query", n=5, categories=None))
+
+    assert results == []
+    assert any("timeout" in r.message.lower() for r in caplog.records)
+
+
+def test_searxng_provider_handles_http_error(caplog: pytest.LogCaptureFixture) -> None:
+    """SearxngProvider returns empty list and logs on HTTP error."""
+    fake_client = FakeHttpxClient(httpx.HTTPStatusError("404", request=None, response=None))
+    provider = SearxngProvider(base_url="http://localhost:8888", timeout_s=8.0, client=fake_client)
+
+    with caplog.at_level(logging.WARNING, logger="briefing.search"):
+        results = asyncio.run(provider.search("test query", n=5, categories=None))
+
+    assert results == []
+    assert any("HTTP error" in r.message for r in caplog.records)
+
+
+# --- DdgProvider Tests ---------------------------------------------------------
+
+
+class FakeDDGSForProvider:
+    """Fake DDGS for testing DdgProvider."""
+
+    def __init__(
+        self, results: list[dict[str, t.Any]] | None = None, raises: Exception | None = None
+    ):
+        self._results = results or []
+        self._raises = raises
+        self.calls: list[dict[str, t.Any]] = []
+
+    def news(self, query: str, **kwargs: t.Any) -> list[dict[str, t.Any]]:
+        self.calls.append({"query": query, "mode": "news", **kwargs})
+        if self._raises:
+            raise self._raises
+        return self._results
+
+    def text(self, query: str, **kwargs: t.Any) -> list[dict[str, t.Any]]:
+        self.calls.append({"query": query, "mode": "text", **kwargs})
+        if self._raises:
+            raise self._raises
+        return self._results
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return None
+
+
+def test_ddg_provider_news_mode() -> None:
+    """DdgProvider uses news() for news categories."""
+    fake = FakeDDGSForProvider(results=[NEWS_HIT, {**NEWS_HIT, "url": "https://example.com/2"}])
+    provider = DdgProvider(ddgs_factory=lambda: fake, region="us-en", timelimit="w")
+
+    results = asyncio.run(provider.search("latest flooding", n=10, categories=["news"]))
+
+    assert len(results) == 2
+    assert all(r.origin == "news" for r in results)
+    assert len(fake.calls) == 1
+    assert fake.calls[0]["mode"] == "news"
+
+
+def test_ddg_provider_text_mode() -> None:
+    """DdgProvider uses text() for web categories."""
+    fake = FakeDDGSForProvider(results=[TEXT_HIT])
+    provider = DdgProvider(ddgs_factory=lambda: fake, region="us-en")
+
+    results = asyncio.run(provider.search("how does python work", n=10, categories=["general"]))
+
+    assert len(results) == 1
+    assert results[0].origin == "text"
+    assert len(fake.calls) == 1
+    assert fake.calls[0]["mode"] == "text"
+
+
+def test_ddg_provider_auto_detects_news() -> None:
+    """DdgProvider auto-detects news from query when no categories given."""
+    fake = FakeDDGSForProvider(results=[NEWS_HIT])
+    provider = DdgProvider(ddgs_factory=lambda: fake, region="us-en")
+
+    results = asyncio.run(provider.search("latest breaking news", n=10, categories=None))
+
+    assert len(results) == 1
+    assert results[0].origin == "news"
+
+
+def test_ddg_provider_handles_rate_limit(caplog: pytest.LogCaptureFixture) -> None:
+    """DdgProvider retries with widened timelimit on rate limit."""
+    # First call raises, second succeeds
+    call_count = [0]
+
+    def raising_news(query, **kwargs):
+        call_count[0] += 1
+        if call_count[0] == 1:
+            raise RatelimitException("rate limited")
+        return [NEWS_HIT]
+
+    fake2 = FakeDDGSForProvider()
+    fake2.news = raising_news
+    provider = DdgProvider(
+        ddgs_factory=lambda: fake2, region="us-en", timelimit="d", max_retries=1, backoff_s=0
+    )
+
+    with caplog.at_level(logging.WARNING, logger="briefing.search"):
+        results = asyncio.run(provider.search("latest flooding", n=10, categories=["news"]))
+
+    assert len(results) == 1
+    assert call_count[0] == 2
+    assert any(
+        "rate-limited" in r.message and "retrying wider" in r.message for r in caplog.records
+    )
+
+
+# --- SearchProviderChain Tests -------------------------------------------------
+
+
+def test_provider_chain_uses_first_successful() -> None:
+    """SearchProviderChain returns results from first provider that succeeds."""
+    searxng_results = [
+        {
+            "url": "https://searxng.com/1",
+            "title": "SearXNG",
+            "content": "from searxng",
+            "engine": "ddg",
+        }
+    ]
+    fake_searxng = FakeHttpxClient(FakeSearxngResponse(results=searxng_results))
+    provider1 = SearxngProvider(base_url="http://localhost:8888", client=fake_searxng)
+
+    # This provider should never be called
+    fake_ddg = FakeDDGSForProvider(results=[NEWS_HIT])
+    provider2 = DdgProvider(ddgs_factory=lambda: fake_ddg)
+
+    chain = SearchProviderChain([provider1, provider2])
+    results = asyncio.run(chain.search("test query", n=5, categories=None))
+
+    assert len(results) == 1
+    assert results[0].title == "SearXNG"
+    assert len(fake_ddg.calls) == 0  # Second provider never called
+
+
+def test_provider_chain_falls_back_on_empty_results() -> None:
+    """SearchProviderChain falls back when first provider returns empty."""
+    # First provider returns empty
+    fake_searxng = FakeHttpxClient(FakeSearxngResponse(results=[]))
+    provider1 = SearxngProvider(base_url="http://localhost:8888", client=fake_searxng)
+
+    # Second provider returns results
+    fake_ddg = FakeDDGSForProvider(results=[NEWS_HIT])
+    provider2 = DdgProvider(ddgs_factory=lambda: fake_ddg)
+
+    chain = SearchProviderChain([provider1, provider2])
+    results = asyncio.run(chain.search("test query", n=5, categories=None))
+
+    assert len(results) == 1
+    assert results[0].title == "Bank raises lending rate"
+    assert len(fake_ddg.calls) == 1  # Second provider called
+
+
+def test_provider_chain_falls_back_on_exception() -> None:
+    """SearchProviderChain falls back when first provider raises exception."""
+    # First provider raises
+    fake_searxng = FakeHttpxClient(httpx.ConnectError("connection refused"))
+    provider1 = SearxngProvider(base_url="http://localhost:8888", client=fake_searxng)
+
+    # Second provider returns results
+    fake_ddg = FakeDDGSForProvider(results=[NEWS_HIT])
+    provider2 = DdgProvider(ddgs_factory=lambda: fake_ddg)
+
+    chain = SearchProviderChain([provider1, provider2])
+    results = asyncio.run(chain.search("test query", n=5, categories=None))
+
+    assert len(results) == 1
+    assert results[0].title == "Bank raises lending rate"
+    assert len(fake_ddg.calls) == 1
+
+
+def test_provider_chain_logs_fallback_reason(caplog: pytest.LogCaptureFixture) -> None:
+    """SearchProviderChain logs why it fell back."""
+    fake_searxng = FakeHttpxClient(FakeSearxngResponse(results=[]))
+    provider1 = SearxngProvider(base_url="http://localhost:8888", client=fake_searxng)
+
+    fake_ddg = FakeDDGSForProvider(results=[NEWS_HIT])
+    provider2 = DdgProvider(ddgs_factory=lambda: fake_ddg)
+
+    chain = SearchProviderChain([provider1, provider2])
+
+    with caplog.at_level(logging.WARNING, logger="briefing.search"):
+        results = asyncio.run(chain.search("test query", n=5, categories=None))
+
+    assert len(results) == 1
+    assert any(
+        "zero results" in r.message and "SearxngProvider" in r.message for r in caplog.records
+    )
+
+
+def test_provider_chain_returns_empty_when_all_fail(caplog: pytest.LogCaptureFixture) -> None:
+    """SearchProviderChain returns empty when all providers fail."""
+    fake_searxng = FakeHttpxClient(FakeSearxngResponse(results=[]))
+    provider1 = SearxngProvider(base_url="http://localhost:8888", client=fake_searxng)
+
+    fake_ddg = FakeDDGSForProvider(results=[])
+    provider2 = DdgProvider(ddgs_factory=lambda: fake_ddg)
+
+    chain = SearchProviderChain([provider1, provider2])
+
+    with caplog.at_level(logging.WARNING, logger="briefing.search"):
+        results = asyncio.run(chain.search("test query", n=5, categories=None))
+
+    assert results == []
+    assert any("exhausted" in r.message.lower() for r in caplog.records)
 
 
 def test_empty_preferred_sources_works() -> None:
