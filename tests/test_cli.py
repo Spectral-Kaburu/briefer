@@ -774,6 +774,9 @@ def _status_env(monkeypatch: t.Any, tmp_path: t.Any) -> None:
     """An isolated state dir, with the network probes stubbed out."""
     monkeypatch.setattr(cli_module, "_STATE_DIR", lambda: tmp_path)
     monkeypatch.setattr(cli_module, "_ddgs_reachable", lambda: True)
+    monkeypatch.setattr(
+        cli_module, "_probe_searxng", lambda *args, **kwargs: asyncio.sleep(0, result=True)
+    )
     monkeypatch.setattr(cli_module, "_local_firecrawl", _UnreachableFirecrawl)
 
 
@@ -788,6 +791,7 @@ def test_status_reports_every_check_spec_section_3_names(
     assert "firecrawl key" in lowered
     assert "gemini key" in lowered
     assert "ddgs" in lowered
+    assert "searxng" in lowered
     assert "api usage" in lowered
 
 
