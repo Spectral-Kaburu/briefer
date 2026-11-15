@@ -55,11 +55,9 @@ from briefing.fetch.router import Method
 from briefing.knowledge.base import KnowledgeSource, Passage, strip_control_chars
 from briefing.knowledge.route import choose_sources
 from briefing.relevance import score_chunk
+from briefing.search import SearchResult
 from briefing.synth import ModelResult, redact
 from briefing.whitelist import normalize_host
-
-if t.TYPE_CHECKING:
-    from briefing.search import SearchResult
 
 logger = logging.getLogger(__name__)
 
@@ -648,6 +646,107 @@ def _select_one_per_host(
     return selected
 
 
+def post_search_process(
+    hits: list[SearchResult],
+    *,
+    preferred_domains: list[tuple[str, float]] | None = None,
+    dead_domains: set[str] | None = None,
+) -> list[SearchResult]:
+    """Post-search processing: dedupe by normalized URL, boost preferred sources,
+    filter obviously dead/unscrapable URLs.
+
+    Args:
+        hits: Raw search results
+        preferred_domains: List of (domain, boost) tuples for preferred sources
+        dead_domains: Set of domains known to be dead/unscrapable
+
+    Returns:
+        Processed and filtered results
+    """
+    if not hits:
+        return hits
+
+    # 1. Dedupe by normalized URL (strip fragment, trailing slash, lowercase)
+    def normalize_url(url: str) -> str:
+        if not url:
+            return url
+        # Remove fragment
+        url = url.split("#", 1)[0]
+        # Remove trailing slash
+        url = url.rstrip("/")
+        # Lowercase
+        return url.lower()
+
+    seen_urls: set[str] = set()
+    deduped: list[SearchResult] = []
+    for hit in hits:
+        norm_url = normalize_url(hit.url)
+        if norm_url and norm_url not in seen_urls:
+            seen_urls.add(norm_url)
+            deduped.append(hit)
+
+    # 2. Boost preferred sources
+    if preferred_domains:
+        # Create a mapping for quick lookup
+        boost_map = {domain.lower(): boost for domain, boost in preferred_domains}
+
+        def get_host(url: str) -> str:
+            from urllib.parse import urlparse
+
+            host = urlparse(url if "//" in url else f"//{url}").hostname or ""
+            return host.lower().removeprefix("www.")
+
+        boosted: list[SearchResult] = []
+        for hit in deduped:
+            host = get_host(hit.url)
+            # Check if this host matches any preferred domain (including subdomains)
+            boost = 0.0
+            for pref_domain, pref_boost in boost_map.items():
+                if host == pref_domain or host.endswith(f".{pref_domain}"):
+                    boost = pref_boost
+                    break
+            if boost > 0:
+                # Create new SearchResult with boosted score
+                boosted.append(
+                    SearchResult(
+                        title=hit.title,
+                        url=hit.url,
+                        snippet=hit.snippet,
+                        source=hit.source,
+                        age=hit.age,
+                        origin=hit.origin,
+                        published_at=hit.published_at,
+                        score=hit.score + boost,
+                    )
+                )
+            else:
+                boosted.append(hit)
+        deduped = boosted
+
+    # 3. Filter dead/unscrapable URLs
+    if dead_domains:
+
+        def get_host(url: str) -> str:
+            from urllib.parse import urlparse
+
+            host = urlparse(url if "//" in url else f"//{url}").hostname or ""
+            return host.lower().removeprefix("www.")
+
+        filtered = []
+        for hit in deduped:
+            host = get_host(hit.url)
+            is_dead = False
+            for dead_domain in dead_domains:
+                if host == dead_domain or host.endswith(f".{dead_domain}"):
+                    is_dead = True
+                    break
+            if not is_dead:
+                filtered.append(hit)
+        deduped = filtered
+
+    return deduped
+
+
 def select_hits(
     hits: list[SearchResult],
     *,
@@ -914,6 +1013,17 @@ async def inquire(
     timings["search"] = time.monotonic() - started
     emit("searched", str(len(hits)))
 
+    # Store original count for Answer.found (before post-search filtering)
+    found_count = len(hits)
+
+    # Post-search processing: dedupe, boost preferred, filter dead
+    # TODO: Get preferred_domains and dead_domains from config
+    hits = post_search_process(
+        hits,
+        preferred_domains=None,  # Will be populated from config
+        dead_domains=None,  # Will be populated from config
+    )
+
     if not hits:
         detail = f" ({notices[-1].message})" if notices else ""
         raise NoSearchResultsError(
@@ -1038,7 +1148,7 @@ async def inquire(
             notices=local,
             model=result,
             profile=profile.name,
-            found=len(hits),
+            found=found_count,
             whitelisted=_whitelist_reasons(whitelist, added),
             provisional=provisional,
             pending=pending_hosts,
