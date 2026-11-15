@@ -37,6 +37,13 @@ class SearchConfig(BaseModel):
     results: int = 10
     region: str = "us-en"
     auto_news_detect: bool = True
+    # SearXNG local instance
+    searxng_url: str = "http://localhost:8888"
+    searxng_timeout_s: float = 8.0
+    # Provider chain: order to try providers (searxng, ddg)
+    providers: list[str] = ["ddg", "searxng"]
+    # SearXNG engines to use
+    searxng_engines: list[str] = []
 
 
 class LocalFirecrawlConfig(BaseModel):
