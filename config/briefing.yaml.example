@@ -18,7 +18,16 @@ search:
   region: us-en
   # Words like "latest/breaking/today/news" switch DDG to news search.
   auto_news_detect: true
-
+  # SearXNG local instance URL.
+  searxng_url: http://localhost:8888
+  # SearXNG request timeout in seconds.
+  searxng_timeout_s: 8
+  # Search provider chain: order to try providers. First successful one wins.
+  # Options: "ddg", "searxng" (default: ddg first for backward compatibility).
+  providers: ["ddg", "searxng"]
+  # SearXNG engines to use (empty = all enabled engines).
+  # Examples: duckduckgo, brave, startpage, mojeek, duckduckgo_news, brave_news
+  searxng_engines: []
 firecrawl:
   local:
     # Self-hosted Firecrawl. Start it with: docker compose up -d
