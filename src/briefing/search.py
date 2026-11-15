@@ -1,4 +1,4 @@
-"""Web search via `ddgs`, normalized to `SearchResult` (SPEC section 5).
+"""Web search via `ddgs` or `searxng`, normalized to `SearchResult` (SPEC section 5).
 
 Primary search path. News-style queries go to `news()` with a `timelimit`; plain
 queries go to `text()`. A rate-limited query is retried once with the timelimit
@@ -15,10 +15,24 @@ import typing as t
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
+import httpx
 from ddgs import DDGS
 from ddgs.exceptions import RatelimitException, TimeoutException
 
 logger = logging.getLogger(__name__)
+
+# Search provider interface ---------------------------------------------------
+
+
+class SearchProvider(t.Protocol):
+    """Protocol for search providers. One function: search(query, n, categories)."""
+
+    async def search(
+        self, query: str, n: int, categories: list[str] | None = None
+    ) -> list[SearchResult]:
+        """Return up to `n` normalized SearchResult items."""
+        ...
+
 
 # Query words that mean "the user wants the news", checked at word boundaries so
 # "newest" is not read as "news" (SPEC section 5 auto-detect).
@@ -117,6 +131,7 @@ class SearchResult(t.NamedTuple):
     age: str = ""
     origin: str = ""
     published_at: datetime = _NO_DATE
+    score: float = 1.0
 
     @classmethod
     def from_ddgs(cls, hit: t.Mapping[str, t.Any], origin: str) -> SearchResult:
@@ -430,6 +445,8 @@ class Searcher:
         preferred: t.Sequence[PreferredSite] = (),
         preferred_extra: int = 3,
         preferred_max_searches: int = 2,
+        # New: provider chain for multi-provider search
+        provider_chain: SearchProviderChain | None = None,
     ) -> None:
         self._factory = ddgs_factory or DDGS
         self.region = region
@@ -445,6 +462,7 @@ class Searcher:
         self.preferred = tuple(preferred)
         self.preferred_extra = preferred_extra
         self.preferred_max_searches = preferred_max_searches
+        self._provider_chain = provider_chain
 
     def mode_for(self, query: str) -> str:
         """Which endpoint this run uses: the forced mode, else auto-detect."""
@@ -456,6 +474,45 @@ class Searcher:
         Never raises for a failed search: an empty list is a valid answer and the
         caller already has the search snippet as a fallback.
         """
+        # If provider chain is configured, use it
+        if self._provider_chain is not None:
+            categories = ["news"] if self.mode_for(query) == "news" else None
+            results = await self._provider_chain.search(query, self.max_results, categories)
+
+            # Preferred sources: extra `site:` hits (and any pinned page) for the
+            # sites whose topics the question mentions, merged in before ranking so
+            # they compete on relevance like everything else, then promoted.
+            relevant = [site for site in self.preferred if site.is_relevant(query)]
+            if relevant:
+                results = _merge_results(results, await self._preferred_hits(query, relevant))
+
+            # T12.1: Re-rank results by relevance to the original query
+            results = _rerank_results(results, query, [site.domain for site in relevant])
+
+            # Firecrawl backup for when provider chain returns nothing
+            if not results and self.backup is not None:
+                logger.info("provider chain returned nothing, trying backup")
+                backup_results = await self._backup_search(query)
+                # T12.1: Also re-rank backup results to ensure relevance
+                reranked = _rerank_results(
+                    backup_results, query, [site.domain for site in relevant]
+                )
+                if not reranked:
+                    logger.warning(
+                        "no results for %r: the provider chain and the backup both"
+                        " returned zero results",
+                        query,
+                    )
+                return reranked
+            if not results and self.backup is None:
+                logger.warning(
+                    "no results for %r: the provider chain returned zero results and no"
+                    " backup is configured",
+                    query,
+                )
+            return results
+
+        # Original DDG-only logic
         # T12.1: Clean the query by stripping filler/stop words
         cleaned_query = search_query(query)
         logger.debug(
@@ -817,3 +874,232 @@ def _rerank_results(
         return results[:1]
 
     return [r for r, s in scored]
+
+
+# --- Search Provider Implementations ------------------------------------------
+
+
+class SearxngProvider:
+    """SearXNG search provider using the local instance.
+
+    GET /search with format=json, short timeout, engine list from config.
+    Maps results[] to SearchResult shape, reads unresponsive_engines for failure reporting.
+    """
+
+    def __init__(
+        self,
+        base_url: str = "http://localhost:8888",
+        timeout_s: float = 8.0,
+        engines: list[str] | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout_s = timeout_s
+        self.engines = engines or []
+        self._client = client
+        self._owns_client = client is None
+
+    async def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=self.timeout_s)
+        return self._client
+
+    async def close(self) -> None:
+        if self._owns_client and self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
+    async def search(
+        self, query: str, n: int, categories: list[str] | None = None
+    ) -> list[SearchResult]:
+        """Search SearXNG and return normalized results."""
+        client = await self._get_client()
+        params: dict[str, t.Any] = {
+            "q": query,
+            "format": "json",
+            "pageno": 1,
+        }
+        if categories:
+            params["categories"] = ",".join(categories)
+        if self.engines:
+            params["engines"] = ",".join(self.engines)
+
+        try:
+            resp = await client.get(f"{self.base_url}/search", params=params)
+            resp.raise_for_status()
+            data = resp.json()
+        except httpx.TimeoutException as exc:
+            logger.warning("SearXNG search timeout for %r: %s", query, exc)
+            return []
+        except httpx.HTTPStatusError as exc:
+            logger.warning("SearXNG search HTTP error for %r: %s", query, exc)
+            return []
+        except httpx.RequestError as exc:
+            logger.warning(
+                "SearXNG search request error for %r: %s: %s", query, type(exc).__name__, exc
+            )
+            return []
+        except ValueError as exc:
+            logger.warning("SearXNG search JSON decode error for %r: %s", query, exc)
+            return []
+
+        results = data.get("results", [])
+        unresponsive = data.get("unresponsive_engines", [])
+        if unresponsive:
+            logger.warning("SearXNG unresponsive engines for %r: %s", query, unresponsive)
+
+        normalized: list[SearchResult] = []
+        for hit in results[:n]:
+            url = hit.get("url", "")
+            if not url:
+                continue
+            title = hit.get("title", "")
+            snippet = hit.get("content", "") or hit.get("snippet", "")
+            engine = hit.get("engine", "searxng")
+            # Score from SearXNG if available
+            score = hit.get("score", 1.0)
+            try:
+                score = float(score)
+            except (TypeError, ValueError):
+                score = 1.0
+
+            normalized.append(
+                SearchResult(
+                    title=title.strip(),
+                    url=url.strip(),
+                    snippet=snippet.strip(),
+                    origin=f"searxng:{engine}",
+                    published_at=_NO_DATE,
+                    score=score,
+                )
+            )
+        return normalized
+
+
+class DdgProvider:
+    """DuckDuckGo search provider using `ddgs`, matching the SearchProvider interface.
+
+    Wraps the existing Searcher logic but exposes the simple search(query, n, categories) interface.
+    """
+
+    def __init__(
+        self,
+        region: str = "us-en",
+        timelimit: str | None = "w",
+        max_retries: int = _MAX_RETRIES,
+        backoff_s: float = 0.0,
+        ddgs_factory: t.Callable[[], t.Any] | None = None,
+    ) -> None:
+        self.region = region
+        self.timelimit = timelimit
+        self.max_retries = max_retries
+        self.backoff_s = backoff_s
+        self._factory = ddgs_factory or DDGS
+
+    async def search(
+        self, query: str, n: int, categories: list[str] | None = None
+    ) -> list[SearchResult]:
+        """Search DDG and return normalized results."""
+        # Determine mode from categories or query
+        mode = "news" if categories and "news" in categories else detect_mode(query)
+
+        # Clean query
+        cleaned_query = search_query(query)
+
+        for attempt in range(self.max_retries + 1):
+            try:
+                with self._factory() as ddgs:
+                    if mode == "news":
+                        kwargs = {"region": self.region, "max_results": n}
+                        if self.timelimit:
+                            kwargs["timelimit"] = self.timelimit
+                        hits = ddgs.news(cleaned_query, **kwargs)
+                    else:
+                        kwargs = {"region": self.region, "max_results": n}
+                        if self.timelimit:
+                            kwargs["timelimit"] = self.timelimit
+                        hits = ddgs.text(cleaned_query, **kwargs)
+            except (RatelimitException, TimeoutException) as exc:
+                if attempt < self.max_retries:
+                    logger.warning(
+                        "DDG %s search rate-limited (%s: %s), retrying wider (timelimit %r)",
+                        mode,
+                        type(exc).__name__,
+                        exc,
+                        widen_timelimit(self.timelimit) if self.timelimit else "y",
+                        exc_info=True,
+                    )
+                    if self.timelimit:
+                        self.timelimit = widen_timelimit(self.timelimit)
+                    if self.backoff_s > 0:
+                        await asyncio.sleep(self.backoff_s * (attempt + 1))
+                    continue
+                else:
+                    logger.warning(
+                        "DDG %s search rate-limited (%s: %s): the wider retry also failed after %d attempt(s)",
+                        mode,
+                        type(exc).__name__,
+                        exc,
+                        attempt + 1,
+                        exc_info=True,
+                    )
+                    return []
+            except Exception as exc:
+                logger.warning(
+                    "DDG %s search failed: %s: %s",
+                    mode,
+                    type(exc).__name__,
+                    exc,
+                    exc_info=True,
+                )
+                return []
+            else:
+                return [SearchResult.from_ddgs(hit, mode) for hit in hits[:n]]
+        return []
+
+
+class SearchProviderChain:
+    """Fallback chain of search providers.
+
+    Tries providers in order. If one errors, times out, or returns zero results,
+    logs why (provider, reason) and falls through to the next.
+    """
+
+    def __init__(self, providers: list[SearchProvider]) -> None:
+        self.providers = providers
+
+    async def search(
+        self, query: str, n: int, categories: list[str] | None = None
+    ) -> list[SearchResult]:
+        last_error = None
+        for provider in self.providers:
+            provider_name = provider.__class__.__name__
+            try:
+                results = await provider.search(query, n, categories)
+                if results:
+                    logger.info(
+                        "Search provider %s returned %d results for %r",
+                        provider_name,
+                        len(results),
+                        query,
+                    )
+                    return results
+                else:
+                    logger.warning(
+                        "Search provider %s returned zero results for %r", provider_name, query
+                    )
+                    last_error = f"{provider_name}: zero results"
+            except Exception as exc:
+                logger.warning(
+                    "Search provider %s failed for %r: %s: %s",
+                    provider_name,
+                    query,
+                    type(exc).__name__,
+                    exc,
+                    exc_info=True,
+                )
+                last_error = f"{provider_name}: {type(exc).__name__}: {exc}"
+                continue
+
+        logger.warning("All search providers exhausted for %r; last error: %s", query, last_error)
+        return []
