@@ -58,7 +58,15 @@ from briefing.inquiry import (
 )
 from briefing.log import configure as configure_logging
 from briefing.log import get_logger
-from briefing.search import PreferredSite, Searcher, SearchResult
+from briefing.search import (
+    DdgProvider,
+    PreferredSite,
+    Searcher,
+    SearchProvider,
+    SearchProviderChain,
+    SearchResult,
+    SearxngProvider,
+)
 from briefing.synth import Gemini, ModelResult, OpenAI, Speaker, call_model
 from briefing.ui import UI
 from briefing.whitelist import Whitelist, WhitelistEntry, normalize_host
@@ -733,9 +741,25 @@ async def _probe_ddgs() -> bool:
     return bool(await searcher.search("briefing"))
 
 
+async def _probe_searxng(base_url: str, timeout_s: float = 8.0) -> bool:
+    """One real SearXNG query: True when SearXNG answers at all."""
+    try:
+        import httpx
+
+        async with httpx.AsyncClient(timeout=timeout_s) as client:
+            resp = await client.get(
+                f"{base_url}/search", params={"q": "test", "format": "json", "pageno": 1}
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            return "results" in data
+    except Exception:  # noqa: BLE001 - any failure is simply "unreachable"
+        return False
+
+
 @app.command()
 def status() -> None:
-    """Health check: local Firecrawl, API key, ddgs, and today's API usage."""
+    """Health check: local Firecrawl, API key, ddgs, SearXNG, and today's API usage."""
     loaded = _load(None)
     firecrawl_key = resolve_api_key(loaded, os.environ)
     gemini_key = resolve_gemini_key(loaded, os.environ)
@@ -743,6 +767,9 @@ def status() -> None:
     used = usage_today(loaded.paths.state_dir / "api-calls.jsonl")
     local_ok = asyncio.run(_local_firecrawl(loaded).health())
     ddgs_ok = _ddgs_reachable()
+    searxng_ok = asyncio.run(
+        _probe_searxng(loaded.search.searxng_url, loaded.search.searxng_timeout_s)
+    )
 
     def row(label: str, ok: bool, detail: str) -> str:
         mark = "✔" if ok else "✘"
@@ -775,6 +802,13 @@ def status() -> None:
             + ("" if gemini_key else ". Set it to use --llm/--synth."),
         ),
         row("ddgs", ddgs_ok, "reachable" if ddgs_ok else "unreachable"),
+        row(
+            "searxng",
+            searxng_ok,
+            f"{loaded.search.searxng_url} reachable"
+            if searxng_ok
+            else f"{loaded.search.searxng_url} unreachable",
+        ),
         row(
             "api usage",
             used < loaded.firecrawl.api.daily_limit,
@@ -1127,16 +1161,54 @@ def _searcher(loaded: Config, mode: str | None) -> Searcher:
     # T8.2: the backup is `FirecrawlSearch`, not the scrape client — it POSTs to
     # `/v2/search`, honors `mode`, and never raises (a failed backup is the last
     # event in a search that already failed).
+    backup = FirecrawlSearch(
+        base_url=loaded.firecrawl.local.base_url,
+        timeout_s=loaded.firecrawl.local.timeout_s,
+    )
+
+    # Build provider chain from config
+    providers: list[SearchProvider] = []
+
+    for provider_name in loaded.search.providers:
+        if provider_name == "searxng":
+            providers.append(
+                SearxngProvider(
+                    base_url=loaded.search.searxng_url,
+                    timeout_s=loaded.search.searxng_timeout_s,
+                    engines=loaded.search.searxng_engines or None,
+                )
+            )
+        elif provider_name == "ddg":
+            providers.append(
+                DdgProvider(
+                    region=loaded.search.region,
+                    timelimit="w",
+                    max_retries=1,
+                    backoff_s=0.0,
+                )
+            )
+        else:
+            LOG.warning("Unknown search provider: %s", provider_name)
+
+    if not providers:
+        # Fallback to DDG if nothing configured
+        providers.append(
+            DdgProvider(
+                region=loaded.search.region,
+                timelimit="w",
+                max_retries=1,
+                backoff_s=0.0,
+            )
+        )
+
+    provider_chain = SearchProviderChain(providers)
+
     return Searcher(
         region=loaded.search.region,
         max_results=loaded.search.results,
-        # SPEC section 2: a news query starts at the past day and widens on its
-        # own; `Searcher`'s own default carries that rule, so nothing is set here.
-        backup=FirecrawlSearch(
-            base_url=loaded.firecrawl.local.base_url,
-            timeout_s=loaded.firecrawl.local.timeout_s,
-        ),
+        backup=backup,
         mode=mode,
+        provider_chain=provider_chain,
         **_preferred_kwargs(loaded),
     )
 
