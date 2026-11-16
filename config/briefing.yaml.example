@@ -110,8 +110,6 @@ briefing:
 # Ask mode configuration: shared by `briefing ask` and `briefing research`,
 # which are one engine with two profiles.
 ask:
-  # Maximum search results to consider for fetching.
-  results: 6
   # Maximum pages to fetch and include in the answer.
   pages: 3
   # Soft deadline in seconds. Pages are read in parallel; when this passes and
@@ -144,3 +142,20 @@ knowledge:
   stackexchange_key_env: STACKEXCHANGE_KEY
   # Quota floor: skip API calls when remaining at or below this value.
   quota_floor: 20
+  backoff: 60
+
+# Preferred source boosting (Phase 13): extra `site:` searches for sites whose
+# topics match the question, merged before ranking and promoted when relevant.
+preferred_sources:
+  enabled: true
+  # Extra results per preferred site (site: search cap).
+  extra_results: 3
+  # Maximum number of preferred sites to search.
+  max_extra_searches: 2
+  # List of preferred sites with topics and optional pinned URLs.
+  # Example:
+  # sources:
+  #   - domain: "python.org"
+  #     topics: ["python", "programming"]
+  #     pinned_url: "https://python.org/downloads"
+  sources: []

@@ -568,7 +568,7 @@ class Searcher:
     async def _preferred_hits(self, query: str, sites: list[PreferredSite]) -> list[SearchResult]:
         """Extra `site:` hits for sites whose topics the query matches."""
         results: list[SearchResult] = []
-        for site in sites:
+        for site in sites[: self.preferred_max_searches]:
             # Pinned URL is always added when topic matches (tested, not optional)
             if site.pinned_url:
                 results.append(

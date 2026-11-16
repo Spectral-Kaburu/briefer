@@ -188,8 +188,6 @@ class AskConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    #: Maximum number of search results to consider for fetching (T9.5).
-    results: int = 6
     #: Maximum number of pages to fetch and include in the answer.
     pages: int = 3
     #: The soft deadline, in seconds, for `ask` and `research` alike. When it

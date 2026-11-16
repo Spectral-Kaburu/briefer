@@ -1189,7 +1189,7 @@ async def inquire(
                     # because we also want to handle CancelledError if a task is
                     # cancelled mid-run; KeyboardInterrupt and SystemExit are re-raised
                     # below.
-                    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
                         raise
                     # `_read_page` catches everything it expects; a bug in it must
                     # still cost one page, never the run. But we must not drop the
@@ -1210,7 +1210,7 @@ async def inquire(
                             heading=hit.title or "",
                             ok=False,
                             error_class=ErrorClass.DEAD,
-                            warning=f"task failed: {type(exc).__name__}: {exc}",
+                            warning=f"task failed: {redact(f'{type(exc).__name__}: {exc}')}",
                             age=getattr(hit, "age", "") or "",
                             outlet=getattr(hit, "source", "") or "",
                         )
