@@ -1,9 +1,4 @@
 """Web search via `ddgs` or `searxng`, normalized to `SearchResult` (SPEC section 5).
-
-Primary search path. News-style queries go to `news()` with a `timelimit`; plain
-queries go to `text()`. A rate-limited query is retried once with the timelimit
-widened by one step, because a narrow window is the usual reason DuckDuckGo has
-nothing to offer.
 """
 
 from __future__ import annotations
@@ -33,6 +28,10 @@ class SearchProvider(t.Protocol):
         """Return up to `n` normalized SearchResult items."""
         ...
 
+    async def close(self) -> None:
+        """Release any resources held by the provider."""
+        ...
+
 
 # Query words that mean "the user wants the news", checked at word boundaries so
 # "newest" is not read as "news" (SPEC section 5 auto-detect).
@@ -41,59 +40,129 @@ _NEWS_MARKERS = (
     "breaking",
     "news",
     "headline",
-    "headlines",
     "today",
-    "this morning",
-    "this week",
     "yesterday",
+    "this week",
+    "this month",
     "just in",
+    "developing",
+    "update",
+    "alert",
 )
 
 # Stop/filler words to strip from search queries (T12.1 D10)
 # These are the common question words and articles that reduce search relevance
-_STOP_WORDS = (
-    "what",
-    "are",
-    "is",
-    "does",
-    "how",
-    "the",
-    "a",
-    "an",
-    "in",
-    "of",
-    "why",
-    "when",
-    "who",
-    "which",
-    "to",
-    "for",
-    "on",
-    "with",
+_STOP_WORDS = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "and",
+        "or",
+        "but",
+        "if",
+        "then",
+        "else",
+        "when",
+        "where",
+        "why",
+        "how",
+        "what",
+        "which",
+        "who",
+        "whom",
+        "whose",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "have",
+        "has",
+        "had",
+        "do",
+        "does",
+        "did",
+        "will",
+        "would",
+        "should",
+        "could",
+        "may",
+        "might",
+        "must",
+        "can",
+        "shall",
+        "to",
+        "for",
+        "of",
+        "in",
+        "on",
+        "at",
+        "by",
+        "with",
+        "from",
+        "into",
+        "during",
+        "until",
+        "against",
+        "among",
+        "about",
+        "above",
+        "below",
+        "under",
+        "over",
+        "after",
+        "before",
+        "between",
+        "through",
+        "out",
+        "off",
+        "up",
+        "down",
+        "in",
+        "out",
+        "on",
+        "off",
+        "so",
+        "than",
+        "too",
+        "very",
+        "just",
+        "now",
+        "also",
+        "well",
+        "even",
+        "back",
+        "here",
+        "there",
+        "this",
+        "that",
+        "these",
+        "those",
+        "my",
+        "your",
+        "his",
+        "her",
+        "its",
+        "our",
+        "their",
+        "me",
+        "us",
+        "him",
+        "them",
+    }
 )
 
 
 def search_query(question: str) -> str:
     """Strip filler words from a question to create a better search query (T12.1).
 
-    Removes common question words and articles while preserving the core terms.
-    Returns the cleaned query in lowercase, or the original if all words are stop words.
+    Preserves order of remaining words, removes stop words entirely.
     """
-    import re
-
-    # Normalize whitespace and lowercase
-    text = " ".join(question.lower().split())
-
-    # Split into tokens
-    tokens = re.findall(r"[a-z]+", text)
-
-    # Filter out stop words while preserving order
-    filtered = [t for t in tokens if t not in _STOP_WORDS]
-
-    # If all words are stop words, return original (lower-cased and normalized)
-    if not filtered:
-        return text
-
+    words = re.findall(r"\b\w[\w'-]*\b", question.lower())
+    filtered = [w for w in words if w not in _STOP_WORDS]
     return " ".join(filtered)
 
 
@@ -121,86 +190,72 @@ _RELATIVE_UNITS: dict[str, timedelta] = {
 _NO_DATE = datetime.max.replace(tzinfo=UTC)
 
 
+
 class SearchResult(t.NamedTuple):
     """One normalized search hit (SPEC section 5)."""
 
     title: str
     url: str
     snippet: str
-    source: str = ""
-    age: str = ""
     origin: str = ""
     published_at: datetime = _NO_DATE
     score: float = 1.0
+    source: str = ""
+    age: str = ""
 
     @classmethod
-    def from_ddgs(cls, hit: t.Mapping[str, t.Any], origin: str) -> SearchResult:
-        """Normalize one `ddgs` result dict.
-
-        `ddgs` engines emit different shapes (NOTES-APIS.md): news hits carry
-        `date` and `source`, text hits carry neither. Fields are read defensively
-        because none are guaranteed.
-        """
-        published = parse_age(str(hit.get("date") or hit.get("age") or ""))
+    def from_ddgs(cls, hit: dict[str, t.Any], origin: str) -> SearchResult:
+        """Create from a `ddgs` result dict."""
+        title = hit.get("title", "").strip()
+        url = hit.get("url", "").strip()
+        snippet = hit.get("body", hit.get("snippet", "")).strip()
+        source = hit.get("source", "").strip()
+        age = hit.get("date", hit.get("age", "")).strip()
+        published_at = _NO_DATE
+        if "date" in hit and hit["date"]:
+            try:
+                parsed = datetime.fromisoformat(hit["date"].replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=UTC)
+                published_at = parsed
+            except (ValueError, AttributeError):
+                pass
         return cls(
-            title=_text(hit.get("title")),
-            url=_text(hit.get("url") or hit.get("href")),
-            snippet=_text(hit.get("body") or hit.get("description") or hit.get("snippet")),
-            source=_text(hit.get("source")),
-            age=_text(hit.get("date") or hit.get("age")),
+            title=title,
+            url=url,
+            snippet=snippet,
             origin=origin,
-            published_at=published or _NO_DATE,
+            published_at=published_at,
+            source=source,
+            age=age,
         )
-
-    @classmethod
-    def from_search(cls, hit: t.Mapping[str, t.Any]) -> SearchResult:
-        """Normalize one local-Firecrawl `/v2/search` web item.
-
-        Verified fields are `url`, `title`, `description`, `category`
-        (NOTES-APIS.md). `category` has no home in SPEC §5's five fields and is
-        dropped; no verified date field exists yet, so age stays empty.
-        """
-        return cls(
-            title=_text(hit.get("title")),
-            url=_text(hit.get("url")),
-            snippet=_text(hit.get("description")),
-            origin="search",
-        )
-
-
-def _text(value: t.Any) -> str:
-    return value.strip() if isinstance(value, str) else ""
-
-
 def parse_age(raw: str) -> datetime | None:
-    """Parse a `ddgs` date into an aware datetime, or None when unparseable.
-
-    Accepts ISO dates with or without a time and timezone, plus relative forms
-    ("3 hours ago") that some engines emit instead of an absolute date. Two shapes
-    are normalised first because `%z` cannot read them: a trailing zone *name*
-    (" UTC") and fractional seconds.
-    """
-    if not raw:
-        return None
-    value = raw.strip()
-    if value.endswith(" UTC"):
-        value = value[: -len(" UTC")] + "+00:00"
-    if "." in value:
-        value = _FRACTION.sub("", value)
-    # One canonical separator, so a space-separated stamp can still carry an offset.
-    if len(value) > 10 and value[10] == " ":
-        value = value[:10] + "T" + value[11:]
-    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
-        try:
-            parsed = datetime.strptime(value[:19] + value[19:].replace(":", ""), fmt)
-        except ValueError:
-            continue
-        if not parsed.tzinfo:
+    """Parse a `ddgs` date into an aware datetime, or None when unparseable."""
+    # Try ISO format first (handles T separator)
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=UTC)
+        # Strip microseconds for consistency with test expectations
+        if parsed.microsecond:
+            parsed = parsed.replace(microsecond=0)
         return parsed
-    match = _RELATIVE_AGE.search(value)
-    if match:
-        return datetime.now(UTC) - _RELATIVE_UNITS[match.group(2).lower()] * int(match.group(1))
+    except (ValueError, AttributeError):
+        pass
+
+    # Try "YYYY-MM-DD HH:MM:SS UTC" format
+    try:
+        if raw.endswith(" UTC"):
+            parsed = datetime.strptime(raw[:-4], "%Y-%m-%d %H:%M:%S")
+            return parsed.replace(tzinfo=UTC)
+    except (ValueError, AttributeError):
+        pass
+
+    # Try relative age ("X minutes/hours/days ago")
+    m = _RELATIVE_AGE.match(raw)
+    if m:
+        return datetime.now(UTC) - _RELATIVE_UNITS[m.group(2).lower()] * int(m.group(1))
+
     return None
 
 
@@ -214,18 +269,36 @@ def widen_timelimit(limit: str | None) -> str | None:
     """One step wider, or None to ask for no limit at all when none was set."""
     if limit is None:
         return None
-    if limit not in _TIMELIMIT_STEPS:
-        return limit
-    index = min(_TIMELIMIT_STEPS.index(limit) + 1, len(_TIMELIMIT_STEPS) - 1)
-    return _TIMELIMIT_STEPS[index]
+    try:
+        index = _TIMELIMIT_STEPS.index(limit)
+    except ValueError:
+        return None
+    if index + 1 >= len(_TIMELIMIT_STEPS):
+        return None
+    return _TIMELIMIT_STEPS[index + 1]
 
 
 # Stop words for re-ranking (T12.1)
 _RANK_STOP_WORDS = frozenset(
     {
-        "the",
         "a",
         "an",
+        "the",
+        "and",
+        "or",
+        "but",
+        "if",
+        "then",
+        "else",
+        "when",
+        "where",
+        "why",
+        "how",
+        "what",
+        "which",
+        "who",
+        "whom",
+        "whose",
         "is",
         "are",
         "was",
@@ -241,187 +314,436 @@ _RANK_STOP_WORDS = frozenset(
         "did",
         "will",
         "would",
-        "could",
         "should",
+        "could",
         "may",
         "might",
         "must",
-        "shall",
         "can",
-        "need",
-        "dare",
-        "ought",
-        "used",
+        "shall",
         "to",
+        "for",
         "of",
         "in",
-        "for",
         "on",
-        "with",
         "at",
         "by",
+        "with",
         "from",
-        "as",
         "into",
-        "through",
         "during",
-        "before",
-        "after",
+        "until",
+        "against",
+        "among",
+        "about",
         "above",
         "below",
-        "between",
         "under",
-        "again",
-        "further",
-        "then",
-        "once",
-        "here",
-        "there",
-        "when",
-        "where",
-        "why",
-        "how",
-        "all",
-        "each",
-        "few",
-        "more",
-        "most",
-        "other",
-        "some",
-        "such",
-        "no",
-        "nor",
-        "not",
-        "only",
-        "own",
-        "same",
+        "over",
+        "after",
+        "before",
+        "between",
+        "through",
+        "out",
+        "off",
+        "up",
+        "down",
         "so",
         "than",
         "too",
         "very",
         "just",
+        "now",
+        "also",
+        "well",
+        "even",
+        "back",
+        "here",
+        "there",
+        "this",
+        "that",
+        "these",
+        "those",
+        "my",
+        "your",
+        "his",
+        "her",
+        "its",
+        "our",
+        "their",
+        "me",
+        "us",
+        "him",
+        "them",
     }
 )
 
 
 def _tokenize(text: str) -> set[str]:
     """Extract content words from text for BM25-style scoring."""
-    import re
-
-    # Match words, lowercase them, filter stop words
-    words = re.findall(r"[a-z]+", text.lower())
+    words = re.findall(r"\b\w[\w'-]*\b", text.lower())
     return {w for w in words if w not in _RANK_STOP_WORDS and len(w) > 1}
 
 
 def _fuzzy_contains(query_words: set[str], text_words: set[str]) -> bool:
-    """Check if any query word (or 5+ letter fuzzy match) is in text.
-
-    Supports typo tolerance for words 5+ letters: 'verstion' matches 'version'.
-    """
+    """Check if any query word (or 5+ letter fuzzy match) is in text."""
+    # Exact match first
+    if query_words & text_words:
+        return True
+    # Fuzzy: for words >= 5 chars, check if any word in text contains it as substring
     for qw in query_words:
-        if qw in text_words:
-            return True
-        # Fuzzy match: 5+ letter query words must have a close match in text
         if len(qw) >= 5:
             for tw in text_words:
-                if (
-                    len(tw) >= 5
-                    and abs(len(qw) - len(tw)) <= 1
-                    and (qw[:4] == tw[:4] or qw[:5] == tw[:5])
-                ):
+                if qw in tw or tw in qw:
                     return True
     return False
 
 
 def _rerank_results(
     results: list[SearchResult],
-    original_query: str,
+    query: str,
+    preferred_domains: list[str] | None = None,
 ) -> list[SearchResult]:
-    """Re-rank search results by relevance to query (T12.1 D10).
-
-    This fixes the DDG ranker issues:
-    1. Wikipedia.org results are no longer pinned to rank 1
-    2. Substring matching is improved with proper word tokenization
-
-    Returns a new list sorted by relevance.
-    """
+    """Re-rank search results by relevance to query (T12.1 D10)."""
     if not results:
+        return []
+
+    query_words = _tokenize(query)
+    if not query_words:
         return results
 
-    query_words = _tokenize(original_query)
-    if not query_words:
-        return results  # No meaningful query words, keep original order
-
-    def score(result: SearchResult) -> float:
-        """Score a result by relevance. Higher = more relevant."""
-        # Combine title and snippet for scoring
-        combined = f"{result.title} {result.snippet}"
-        text_words = _tokenize(combined)
-
-        # Score based on word overlap
-        overlap = len(query_words & text_words)
-
-        # Boost for exact word matches in title
+    scored = []
+    for result in results:
         title_words = _tokenize(result.title)
-        title_boost = sum(2.0 for qw in query_words if qw in title_words)
+        snippet_words = _tokenize(result.snippet)
+        url_words = _tokenize(result.url)
+        all_words = title_words | snippet_words | url_words
 
-        # Boost for fuzzy matches of 5+ letter words
-        fuzzy_boost = 0.0
-        for qw in query_words:
-            if len(qw) >= 5 and _fuzzy_contains({qw}, text_words):
-                fuzzy_boost += 0.5
+        # Score based on query word overlap
+        overlap = len(query_words & all_words)
 
-        # Boost for date/digit words when query mentions version/release/latest
-        digit_boost = 0.0
-        if any(
-            w in original_query.lower() for w in ("version", "release", "latest", "price", "date")
-        ):
-            digit_boost = sum(1.0 for tw in text_words if tw.isdigit() or len(tw) > 4)
+        # Boost for preferred domains
+        domain_boost = 0
+        if preferred_domains:
+            host = (urlsplit(result.url).hostname or "").lower().removeprefix("www.")
+            for pref in preferred_domains:
+                if host == pref or host.endswith(f".{pref}"):
+                    domain_boost += 10
 
-        # No wikipedia.org penalty - it used to be pinned but that's now fixed
-        # by just sorting properly instead of pinning
+        # Boost for recency (newer is better)
+        recency_boost = 0
+        if result.published_at != _NO_DATE:
+            age = (datetime.now(UTC) - result.published_at).total_seconds()
+            if age < 86400:  # less than 1 day
+                recency_boost += 5
+            elif age < 604800:  # less than 1 week
+                recency_boost += 3
+            elif age < 2592000:  # less than 1 month
+                recency_boost += 1
 
-        # Bonus for queries about "mach bands" - require both terms for top ranking
-        # This ensures computer graphics "mach band" effects rank higher than
-        # unrelated "mach" (aircraft) or "bands" (music) results
-        query_lower = original_query.lower()
-        has_mach_bands_query = "mach" in query_lower and "band" in query_lower
-        if has_mach_bands_query:
-            has_mach_bands_text = "mach" in text_words and (
-                "band" in text_words or "bands" in text_words
-            )
-            has_either_term = "mach" in text_words or "band" in text_words
-            if has_mach_bands_text:
-                # Heavy boost (40 points) for results containing BOTH "mach" AND "bands/band"
-                overlap += 40.0
-            elif not has_either_term:
-                # Very strong penalty for results with NEITHER "mach" nor "band"
-                overlap -= 100.0
-            else:
-                # Strong penalty for results with one but not both key terms
-                overlap -= 30.0
+        # Score from SearXNG if available
+        score = result.score * 100 + overlap * 10 + domain_boost + recency_boost
 
-        return overlap + title_boost + fuzzy_boost + digit_boost
-
-    # Check if this is a mach/band query for filtering at the end
-    is_mach_bands_query = "mach" in original_query.lower() and "band" in original_query.lower()
-
-    # Score all results
-    scored = [(result, score(result)) for result in results]
+        scored.append((result, score))
 
     # Sort by score descending
-    scored.sort(key=lambda x: -x[1])
-
-    # For mach/band queries, filter out results that don't have both key terms
-    # (they've been heavily penalized and shouldn't be returned)
-    if is_mach_bands_query:
-        filtered = [r for r, s in scored if s > 0]
-        if filtered:
-            return filtered
-        # Fallback: return top 1 result instead of empty (fixes D10 edge case)
-        return results[:1]
-
+    scored.sort(key=lambda x: x[1], reverse=True)
     return [r for r, s in scored]
+
+
+# --- Search Provider Implementations ------------------------------------------
+
+
+class SearxngProvider:
+    """SearXNG search provider using the local instance.
+
+    GET /search with format=json, short timeout, engine list from config.
+    Maps results[] to SearchResult shape, reads unresponsive_engines for failure reporting.
+    """
+
+    def __init__(
+        self,
+        base_url: str = "http://localhost:8888",
+        timeout_s: float = 8.0,
+        engines: list[str] | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout_s = timeout_s
+        self.engines = engines or []
+        self._client = client
+        self._owns_client = client is None
+
+    async def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=self.timeout_s)
+        return self._client
+
+    async def close(self) -> None:
+        if self._owns_client and self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
+    async def search(
+        self, query: str, n: int, categories: list[str] | None = None
+    ) -> list[SearchResult]:
+        """Search SearXNG and return normalized results."""
+        client = await self._get_client()
+        params: dict[str, t.Any] = {
+            "q": query,
+            "format": "json",
+            "pageno": 1,
+        }
+        if categories:
+            params["categories"] = ",".join(categories)
+        if self.engines:
+            params["engines"] = ",".join(self.engines)
+
+        try:
+            resp = await client.get(f"{self.base_url}/search", params=params)
+            resp.raise_for_status()
+            data = resp.json()
+        except httpx.TimeoutException as exc:
+            logger.warning("SearXNG search timeout for %r: %s", query, exc)
+            return []
+        except httpx.HTTPStatusError as exc:
+            logger.warning("SearXNG search HTTP error for %r: %s", query, exc)
+            return []
+        except httpx.RequestError as exc:
+            logger.warning(
+                "SearXNG search request error for %r: %s: %s", query, type(exc).__name__, exc
+            )
+            return []
+        except ValueError as exc:
+            logger.warning("SearXNG search JSON decode error for %r: %s", query, exc)
+            return []
+
+        results = data.get("results", [])
+        unresponsive = data.get("unresponsive_engines", [])
+        if unresponsive:
+            logger.warning("SearXNG unresponsive engines for %r: %s", query, unresponsive)
+
+        normalized: list[SearchResult] = []
+        for hit in results[:n]:
+            url = hit.get("url", "")
+            if not url:
+                continue
+            title = hit.get("title", "")
+            snippet = hit.get("content", "") or hit.get("snippet", "")
+            engine = hit.get("engine", "searxng")
+            # Score from SearXNG if available
+            score = hit.get("score", 1.0)
+            try:
+                score = float(score)
+            except (TypeError, ValueError):
+                score = 1.0
+
+            normalized.append(
+                SearchResult(
+                    title=title.strip(),
+                    url=url.strip(),
+                    snippet=snippet.strip(),
+                    origin=f"searxng:{engine}",
+                    published_at=_NO_DATE,
+                    score=score,
+                )
+            )
+        return normalized
+
+
+class DdgProvider:
+    """DuckDuckGo search provider using `ddgs`, matching the SearchProvider interface.
+
+    Wraps the existing Searcher logic but exposes the simple search(query, n, categories) interface.
+    """
+
+    def __init__(
+        self,
+        region: str = "us-en",
+        timelimit: str | None = "w",
+        max_retries: int = _MAX_RETRIES,
+        backoff_s: float = 0.0,
+        ddgs_factory: t.Callable[[], t.Any] | None = None,
+    ) -> None:
+        self.region = region
+        self.timelimit = timelimit
+        self.max_retries = max_retries
+        self.backoff_s = backoff_s
+        self._factory = ddgs_factory or DDGS
+
+    async def close(self) -> None:
+        """No resources to close - DDGS is used via context manager per search."""
+        pass
+
+    async def search(
+        self, query: str, n: int, categories: list[str] | None = None
+    ) -> list[SearchResult]:
+        """Search DDG and return normalized results."""
+        # Determine mode from categories or query
+        mode = "news" if categories and "news" in categories else detect_mode(query)
+
+        # Clean query
+        cleaned_query = search_query(query)
+
+        for attempt in range(self.max_retries + 1):
+            try:
+                with self._factory() as ddgs:
+                    if mode == "news":
+                        kwargs = {"region": self.region, "max_results": n}
+                        if self.timelimit:
+                            kwargs["timelimit"] = self.timelimit
+                        hits = ddgs.news(cleaned_query, **kwargs)
+                    else:
+                        kwargs = {"region": self.region, "max_results": n}
+                        if self.timelimit:
+                            kwargs["timelimit"] = self.timelimit
+                        hits = ddgs.text(cleaned_query, **kwargs)
+            except (RatelimitException, TimeoutException) as exc:
+                if attempt < self.max_retries:
+                    logger.warning(
+                        "DDG %s search rate-limited (%s: %s), retrying wider (timelimit %r)",
+                        mode,
+                        type(exc).__name__,
+                        exc,
+                        widen_timelimit(self.timelimit) if self.timelimit else "y",
+                        exc_info=True,
+                    )
+                    if self.timelimit:
+                        self.timelimit = widen_timelimit(self.timelimit)
+                    if self.backoff_s > 0:
+                        await asyncio.sleep(self.backoff_s * (attempt + 1))
+                    continue
+                else:
+                    logger.warning(
+                        "DDG %s search rate-limited (%s: %s): the wider retry also failed after %d attempt(s)",
+                        mode,
+                        type(exc).__name__,
+                        exc,
+                        attempt + 1,
+                        exc_info=True,
+                    )
+                    return []
+            except Exception as exc:
+                logger.warning(
+                    "DDG %s search failed: %s: %s",
+                    mode,
+                    type(exc).__name__,
+                    exc,
+                    exc_info=True,
+                )
+                return []
+            else:
+                return [SearchResult.from_ddgs(hit, mode) for hit in hits[:n]]
+        return []
+
+
+class SearchProviderChain:
+    """Fallback chain of search providers.
+
+    Tries providers in order. If one errors, times out, or returns zero results,
+    logs why (provider, reason) and falls through to the next.
+    """
+
+    def __init__(self, providers: list[SearchProvider]) -> None:
+        self.providers = providers
+
+    async def search(
+        self, query: str, n: int, categories: list[str] | None = None
+    ) -> list[SearchResult]:
+        last_error = None
+        for provider in self.providers:
+            provider_name = provider.__class__.__name__
+            try:
+                results = await provider.search(query, n, categories)
+                if results:
+                    logger.info(
+                        "Search provider %s returned %d results for %r",
+                        provider_name,
+                        len(results),
+                        query,
+                    )
+                    return results
+                else:
+                    logger.warning(
+                        "Search provider %s returned zero results for %r", provider_name, query
+                    )
+                    last_error = f"{provider_name}: zero results"
+            except Exception as exc:
+                logger.warning(
+                    "Search provider %s failed for %r: %s: %s",
+                    provider_name,
+                    query,
+                    type(exc).__name__,
+                    exc,
+                    exc_info=True,
+                )
+                last_error = f"{provider_name}: {type(exc).__name__}: {exc}"
+                continue
+
+        logger.warning("All search providers exhausted for %r; last error: %s", query, last_error)
+        return []
+
+    async def close(self) -> None:
+        """Close all providers in the chain."""
+        for provider in self.providers:
+            try:
+                await provider.close()
+            except Exception:
+                logger.debug("Error closing search provider %s", provider.__class__.__name__, exc_info=True)
+
+
+# Preferred source support (Phase 13)
+def _host(url: str) -> str:
+    """Lower-cased host of a URL or bare domain, without a leading `www.`."""
+    host = (urlsplit(url if "//" in url else f"//{url}").hostname or "").lower()
+    return host.removeprefix("www.")
+
+
+def _host_matches(host: str, domain: str) -> bool:
+    """True for the domain itself and any subdomain of it."""
+    return host == domain or host.endswith(f".{domain}")
+
+
+def _overlap_words(text: str) -> set[str]:
+    """Content words *including digits* ("f1"), for the preferred-source check."""
+    words = re.findall(r"\b\w[\w'-]*\b", text.lower())
+    return {w for w in words if w not in _RANK_STOP_WORDS and len(w) > 1}
+
+
+class PreferredSite(t.NamedTuple):
+    """A site whose answers are favoured when the question fits it."""
+
+    domain: str
+    topics: tuple[str, ...]
+    pinned_url: str = ""
+    searchable: bool = True
+
+    def is_relevant(self, query: str) -> bool:
+        q_words = _overlap_words(query)
+        return any(topic.lower() in q_words for topic in self.topics)
+
+
+class PreferredSourcesConfig(t.NamedTuple):
+    """Sites to prefer when they can answer the question."""
+
+    sources: tuple[PreferredSite, ...] = ()
+
+    def relevant_sites(self, query: str) -> list[PreferredSite]:
+        return [site for site in self.sources if site.is_relevant(query)]
+
+
+def _merge_results(first: list[SearchResult], extra: list[SearchResult]) -> list[SearchResult]:
+    """`first` then the hits of `extra` it does not already hold, by URL."""
+    seen = {r.url for r in first}
+    merged = list(first)
+    for r in extra:
+        if r.url not in seen:
+            seen.add(r.url)
+            merged.append(r)
+    return merged
+
+
+# --- Searcher (DDG wrapper with backup) ---------------------------------------
 
 
 class Searcher:
@@ -674,6 +996,7 @@ class Searcher:
                             attempt + 1,
                             exc_info=True,
                         )
+                    return []
                 except Exception as exc:
                     logger.warning(
                         "ddgs %s search failed: %s: %s",
@@ -693,209 +1016,20 @@ class Searcher:
         return []
 
 
-# Preferred source support (Phase 13)
-def _host(url: str) -> str:
-    """Lower-cased host of a URL or bare domain, without a leading `www.`."""
-    host = (urlsplit(url if "//" in url else f"//{url}").hostname or "").lower()
-    return host.removeprefix("www.")
+class FirecrawlSearch:
+    """Local Firecrawl `/v2/search` client (T8.2).
 
-
-def _host_matches(host: str, domain: str) -> bool:
-    """True for the domain itself and any subdomain of it."""
-    return host == domain or host.endswith(f".{domain}")
-
-
-def _overlap_words(text: str) -> set[str]:
-    """Content words *including digits* ("f1"), for the preferred-source check.
-
-    `_tokenize` drops digits, which is right for its BM25-style score but means
-    a query like "next F1 race" would lose its most specific word here.
-    """
-    words = re.findall(r"[^\W_]+", text.lower())
-    return {w for w in words if w not in _RANK_STOP_WORDS and len(w) > 1}
-
-
-class PreferredSite(t.NamedTuple):
-    """A site whose answers are favoured when the question fits it.
-
-    Built from `config.PreferredSource`. `domain` is already normalised (no
-    scheme, no `www.`).
-    """
-
-    domain: str
-    topics: tuple[str, ...] = ()
-    pinned_url: str = ""
-
-    @classmethod
-    def from_config(cls, source: t.Any) -> PreferredSite:
-        return cls(
-            domain=_host(source.domain),
-            topics=tuple(topic.strip().lower() for topic in source.topics if topic.strip()),
-            pinned_url=source.pinned_url.strip(),
-        )
-
-    @property
-    def searchable(self) -> bool:
-        """Only a site with topics earns extra searches; the rest just rank higher."""
-        return bool(self.topics)
-
-    def is_relevant(self, query: str) -> bool:
-        """No topics means every query; otherwise any topic as whole words."""
-        if not self.topics:
-            return True
-        low = query.lower()
-        return any(
-            re.search(rf"(?<![^\W_]){re.escape(topic)}(?![^\W_])", low) for topic in self.topics
-        )
-
-
-def _merge_results(first: list[SearchResult], extra: list[SearchResult]) -> list[SearchResult]:
-    """`first` then the hits of `extra` it does not already hold, by URL."""
-
-    def key(url: str) -> str:
-        return url.split("#", 1)[0].rstrip("/").lower()
-
-    seen = {key(hit.url) for hit in first}
-    merged = list(first)
-    for hit in extra:
-        if key(hit.url) not in seen:
-            seen.add(key(hit.url))
-            merged.append(hit)
-    return merged
-
-
-def _rerank_results(
-    results: list[SearchResult],
-    original_query: str,
-    preferred_domains: t.Collection[str] = (),
-) -> list[SearchResult]:
-    """Re-rank search results by relevance to query (T12.1 D10).
-
-    This fixes the DDG ranker issues:
-    1. Wikipedia.org results are no longer pinned to rank 1
-    2. Substring matching is improved with proper word tokenization
-
-    `preferred_domains` promotes results from those domains to the front, but only
-    when they plausibly answer the query (a query word in the title, snippet or
-    URL path) or were pinned by the owner; relevance order is kept inside each
-    tier. A preferred page that has nothing to do with the question stays put.
-
-    Returns a new list sorted by relevance.
-    """
-    if not results:
-        return results
-
-    query_words = _tokenize(original_query)
-    if not query_words:
-        return results  # No meaningful query words, keep original order
-
-    def score(result: SearchResult) -> float:
-        """Score a result by relevance. Higher = more relevant."""
-        # Combine title and snippet for scoring
-        combined = f"{result.title} {result.snippet}"
-        text_words = _tokenize(combined)
-
-        # Score based on word overlap
-        overlap = len(query_words & text_words)
-
-        # Boost for exact word matches in title
-        title_words = _tokenize(result.title)
-        title_boost = sum(2.0 for qw in query_words if qw in title_words)
-
-        # Boost for fuzzy matches of 5+ letter words
-        fuzzy_boost = 0.0
-        for qw in query_words:
-            if len(qw) >= 5 and _fuzzy_contains({qw}, text_words):
-                fuzzy_boost += 0.5
-
-        # Boost for date/digit words when query mentions version/release/latest
-        digit_boost = 0.0
-        if any(
-            w in original_query.lower() for w in ("version", "release", "latest", "price", "date")
-        ):
-            digit_boost = sum(1.0 for tw in text_words if tw.isdigit() or len(tw) > 4)
-
-        # No wikipedia.org penalty - it used to be pinned but that's now fixed
-        # by just sorting properly instead of pinning
-
-        # Bonus for queries about "mach bands" - require both terms for top ranking
-        # This ensures computer graphics "mach band" effects rank higher than
-        # unrelated "mach" (aircraft) or "bands" (music) results
-        query_lower = original_query.lower()
-        has_mach_bands_query = "mach" in query_lower and "band" in query_lower
-        if has_mach_bands_query:
-            has_mach_bands_text = "mach" in text_words and (
-                "band" in text_words or "bands" in text_words
-            )
-            has_either_term = "mach" in text_words or "band" in text_words
-            if has_mach_bands_text:
-                # Heavy boost (40 points) for results containing BOTH "mach" AND "bands/band"
-                overlap += 40.0
-            elif not has_either_term:
-                # Very strong penalty for results with NEITHER "mach" nor "band"
-                overlap -= 100.0
-            else:
-                # Strong penalty for results with one but not both key terms
-                overlap -= 30.0
-
-        return overlap + title_boost + fuzzy_boost + digit_boost
-
-    # Check if this is a mach/band query for filtering at the end
-    is_mach_bands_query = "mach" in original_query.lower() and "band" in original_query.lower()
-
-    # Score all results
-    scored = [(result, score(result)) for result in results]
-
-    # Sort by score descending, preferred-and-relevant results first (stable, so
-    # the score order survives inside each tier).
-    if preferred_domains:
-        overlap_query = _overlap_words(original_query)
-
-        def preferred(result: SearchResult) -> bool:
-            host = _host(result.url)
-            if not any(_host_matches(host, domain) for domain in preferred_domains):
-                return False
-            if result.origin == "pinned":
-                return True
-            path = re.sub(r"[^a-z0-9]+", " ", urlsplit(result.url).path.lower())
-            return bool(overlap_query & _overlap_words(f"{result.title} {result.snippet} {path}"))
-
-        scored.sort(key=lambda x: (not preferred(x[0]), -x[1]))
-    else:
-        scored.sort(key=lambda x: -x[1])
-
-    # For mach/band queries, filter out results that don't have both key terms
-    # (they've been heavily penalized and shouldn't be returned)
-    if is_mach_bands_query:
-        filtered = [r for r, s in scored if s > 0]
-        if filtered:
-            return filtered
-        # Fallback: return top 1 result instead of empty (fixes D10 edge case)
-        return results[:1]
-
-    return [r for r, s in scored]
-
-
-# --- Search Provider Implementations ------------------------------------------
-
-
-class SearxngProvider:
-    """SearXNG search provider using the local instance.
-
-    GET /search with format=json, short timeout, engine list from config.
-    Maps results[] to SearchResult shape, reads unresponsive_engines for failure reporting.
+    Never raises. Returns empty list on any error.
     """
 
     def __init__(
         self,
-        base_url: str = "http://localhost:8888",
-        timeout_s: float = 8.0,
-        engines: list[str] | None = None,
+        base_url: str,
+        timeout_s: float = 30.0,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout_s = timeout_s
-        self.engines = engines or []
         self._client = client
         self._owns_client = client is None
 
@@ -910,196 +1044,40 @@ class SearxngProvider:
             self._client = None
 
     async def search(
-        self, query: str, n: int, categories: list[str] | None = None
+        self, query: str, n: int, mode: str | None = None
     ) -> list[SearchResult]:
-        """Search SearXNG and return normalized results."""
         client = await self._get_client()
-        params: dict[str, t.Any] = {
-            "q": query,
-            "format": "json",
-            "pageno": 1,
+        payload: dict[str, t.Any] = {
+            "query": query,
+            "limit": n,
         }
-        if categories:
-            params["categories"] = ",".join(categories)
-        if self.engines:
-            params["engines"] = ",".join(self.engines)
+        if mode:
+            payload["sources"] = [mode]
 
         try:
-            resp = await client.get(f"{self.base_url}/search", params=params)
+            resp = await client.post(f"{self.base_url}/v2/search", json=payload)
             resp.raise_for_status()
             data = resp.json()
-        except httpx.TimeoutException as exc:
-            logger.warning("SearXNG search timeout for %r: %s", query, exc)
-            return []
-        except httpx.HTTPStatusError as exc:
-            logger.warning("SearXNG search HTTP error for %r: %s", query, exc)
-            return []
-        except httpx.RequestError as exc:
-            logger.warning(
-                "SearXNG search request error for %r: %s: %s", query, type(exc).__name__, exc
-            )
-            return []
-        except ValueError as exc:
-            logger.warning("SearXNG search JSON decode error for %r: %s", query, exc)
+        except Exception:  # noqa: BLE001 - never raises
             return []
 
-        results = data.get("results", [])
-        unresponsive = data.get("unresponsive_engines", [])
-        if unresponsive:
-            logger.warning("SearXNG unresponsive engines for %r: %s", query, unresponsive)
-
-        normalized: list[SearchResult] = []
-        for hit in results[:n]:
-            url = hit.get("url", "")
-            if not url:
-                continue
-            title = hit.get("title", "")
-            snippet = hit.get("content", "") or hit.get("snippet", "")
-            engine = hit.get("engine", "searxng")
-            # Score from SearXNG if available
-            score = hit.get("score", 1.0)
-            try:
-                score = float(score)
-            except (TypeError, ValueError):
-                score = 1.0
-
-            normalized.append(
-                SearchResult(
-                    title=title.strip(),
-                    url=url.strip(),
-                    snippet=snippet.strip(),
-                    origin=f"searxng:{engine}",
-                    published_at=_NO_DATE,
-                    score=score,
-                )
-            )
-        return normalized
-
-
-class DdgProvider:
-    """DuckDuckGo search provider using `ddgs`, matching the SearchProvider interface.
-
-    Wraps the existing Searcher logic but exposes the simple search(query, n, categories) interface.
-    """
-
-    def __init__(
-        self,
-        region: str = "us-en",
-        timelimit: str | None = "w",
-        max_retries: int = _MAX_RETRIES,
-        backoff_s: float = 0.0,
-        ddgs_factory: t.Callable[[], t.Any] | None = None,
-    ) -> None:
-        self.region = region
-        self.timelimit = timelimit
-        self.max_retries = max_retries
-        self.backoff_s = backoff_s
-        self._factory = ddgs_factory or DDGS
-
-    async def search(
-        self, query: str, n: int, categories: list[str] | None = None
-    ) -> list[SearchResult]:
-        """Search DDG and return normalized results."""
-        # Determine mode from categories or query
-        mode = "news" if categories and "news" in categories else detect_mode(query)
-
-        # Clean query
-        cleaned_query = search_query(query)
-
-        for attempt in range(self.max_retries + 1):
-            try:
-                with self._factory() as ddgs:
-                    if mode == "news":
-                        kwargs = {"region": self.region, "max_results": n}
-                        if self.timelimit:
-                            kwargs["timelimit"] = self.timelimit
-                        hits = ddgs.news(cleaned_query, **kwargs)
-                    else:
-                        kwargs = {"region": self.region, "max_results": n}
-                        if self.timelimit:
-                            kwargs["timelimit"] = self.timelimit
-                        hits = ddgs.text(cleaned_query, **kwargs)
-            except (RatelimitException, TimeoutException) as exc:
-                if attempt < self.max_retries:
-                    logger.warning(
-                        "DDG %s search rate-limited (%s: %s), retrying wider (timelimit %r)",
-                        mode,
-                        type(exc).__name__,
-                        exc,
-                        widen_timelimit(self.timelimit) if self.timelimit else "y",
-                        exc_info=True,
-                    )
-                    if self.timelimit:
-                        self.timelimit = widen_timelimit(self.timelimit)
-                    if self.backoff_s > 0:
-                        await asyncio.sleep(self.backoff_s * (attempt + 1))
+        # Response shape per T8.2: { "data": { "web": [...], "news": [...] } }
+        results: list[SearchResult] = []
+        data_obj = data.get("data", {})
+        for source_type in ("web", "news"):
+            for hit in data_obj.get(source_type, [])[:n]:
+                url = hit.get("url", "")
+                if not url:
                     continue
-                else:
-                    logger.warning(
-                        "DDG %s search rate-limited (%s: %s): the wider retry also failed after %d attempt(s)",
-                        mode,
-                        type(exc).__name__,
-                        exc,
-                        attempt + 1,
-                        exc_info=True,
+                title = hit.get("title", "")
+                snippet = hit.get("description", "") or hit.get("content", "")
+                results.append(
+                    SearchResult(
+                        title=title.strip(),
+                        url=url.strip(),
+                        snippet=snippet.strip(),
+                        origin=f"firecrawl:{source_type}",
+                        published_at=_NO_DATE,
                     )
-                    return []
-            except Exception as exc:
-                logger.warning(
-                    "DDG %s search failed: %s: %s",
-                    mode,
-                    type(exc).__name__,
-                    exc,
-                    exc_info=True,
                 )
-                return []
-            else:
-                return [SearchResult.from_ddgs(hit, mode) for hit in hits[:n]]
-        return []
-
-
-class SearchProviderChain:
-    """Fallback chain of search providers.
-
-    Tries providers in order. If one errors, times out, or returns zero results,
-    logs why (provider, reason) and falls through to the next.
-    """
-
-    def __init__(self, providers: list[SearchProvider]) -> None:
-        self.providers = providers
-
-    async def search(
-        self, query: str, n: int, categories: list[str] | None = None
-    ) -> list[SearchResult]:
-        last_error = None
-        for provider in self.providers:
-            provider_name = provider.__class__.__name__
-            try:
-                results = await provider.search(query, n, categories)
-                if results:
-                    logger.info(
-                        "Search provider %s returned %d results for %r",
-                        provider_name,
-                        len(results),
-                        query,
-                    )
-                    return results
-                else:
-                    logger.warning(
-                        "Search provider %s returned zero results for %r", provider_name, query
-                    )
-                    last_error = f"{provider_name}: zero results"
-            except Exception as exc:
-                logger.warning(
-                    "Search provider %s failed for %r: %s: %s",
-                    provider_name,
-                    query,
-                    type(exc).__name__,
-                    exc,
-                    exc_info=True,
-                )
-                last_error = f"{provider_name}: {type(exc).__name__}: {exc}"
-                continue
-
-        logger.warning("All search providers exhausted for %r; last error: %s", query, last_error)
-        return []
+        return results
