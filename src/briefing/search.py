@@ -1,5 +1,4 @@
-"""Web search via `ddgs` or `searxng`, normalized to `SearchResult` (SPEC section 5).
-"""
+"""Web search via `ddgs` or `searxng`, normalized to `SearchResult` (SPEC section 5)."""
 
 from __future__ import annotations
 
@@ -7,12 +6,16 @@ import asyncio
 import logging
 import re
 import typing as t
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
 import httpx
 from ddgs import DDGS
 from ddgs.exceptions import RatelimitException, TimeoutException
+
+from briefing.config import PreferredSource
+from briefing.whitelist import normalize_host
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +44,7 @@ _NEWS_MARKERS = (
     "news",
     "headline",
     "today",
+    "today's",
     "yesterday",
     "this week",
     "this month",
@@ -48,6 +52,7 @@ _NEWS_MARKERS = (
     "developing",
     "update",
     "alert",
+    "this morning",
 )
 
 # Stop/filler words to strip from search queries (T12.1 D10)
@@ -121,10 +126,6 @@ _STOP_WORDS = frozenset(
         "off",
         "up",
         "down",
-        "in",
-        "out",
-        "on",
-        "off",
         "so",
         "than",
         "too",
@@ -190,7 +191,6 @@ _RELATIVE_UNITS: dict[str, timedelta] = {
 _NO_DATE = datetime.max.replace(tzinfo=UTC)
 
 
-
 class SearchResult(t.NamedTuple):
     """One normalized search hit (SPEC section 5)."""
 
@@ -204,17 +204,28 @@ class SearchResult(t.NamedTuple):
     age: str = ""
 
     @classmethod
+    def from_search(cls, hit: dict[str, t.Any]) -> SearchResult:
+        """Create from a Firecrawl search hit dict."""
+        return cls(
+            title=hit.get("title", "").strip(),
+            url=hit.get("url", "").strip(),
+            snippet=hit.get("description", hit.get("content", "")).strip(),
+            origin="search",
+            published_at=_NO_DATE,
+        )
+
+    @classmethod
     def from_ddgs(cls, hit: dict[str, t.Any], origin: str) -> SearchResult:
         """Create from a `ddgs` result dict."""
         title = hit.get("title", "").strip()
-        url = hit.get("url", "").strip()
+        url = hit.get("href", hit.get("url", "")).strip()
         snippet = hit.get("body", hit.get("snippet", "")).strip()
         source = hit.get("source", "").strip()
         age = hit.get("date", hit.get("age", "")).strip()
         published_at = _NO_DATE
-        if "date" in hit and hit["date"]:
+        if hit.get("date"):
             try:
-                parsed = datetime.fromisoformat(hit["date"].replace("Z", "+00:00"))
+                parsed = datetime.fromisoformat(hit["date"])
                 if parsed.tzinfo is None:
                     parsed = parsed.replace(tzinfo=UTC)
                 published_at = parsed
@@ -229,11 +240,13 @@ class SearchResult(t.NamedTuple):
             source=source,
             age=age,
         )
+
+
 def parse_age(raw: str) -> datetime | None:
     """Parse a `ddgs` date into an aware datetime, or None when unparseable."""
     # Try ISO format first (handles T separator)
     try:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(raw)
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=UTC)
         # Strip microseconds for consistency with test expectations
@@ -266,7 +279,10 @@ def detect_mode(query: str) -> str:
 
 
 def widen_timelimit(limit: str | None) -> str | None:
-    """One step wider, or None to ask for no limit at all when none was set."""
+    """One step wider, or None to ask for no limit at all when none was set.
+
+    If already at the widest limit ("y"), returns "y" (stays at widest).
+    """
     if limit is None:
         return None
     try:
@@ -274,7 +290,7 @@ def widen_timelimit(limit: str | None) -> str | None:
     except ValueError:
         return None
     if index + 1 >= len(_TIMELIMIT_STEPS):
-        return None
+        return _TIMELIMIT_STEPS[-1]  # Already at widest, stay there
     return _TIMELIMIT_STEPS[index + 1]
 
 
@@ -573,7 +589,6 @@ class DdgProvider:
 
     async def close(self) -> None:
         """No resources to close - DDGS is used via context manager per search."""
-        pass
 
     async def search(
         self, query: str, n: int, categories: list[str] | None = None
@@ -689,7 +704,9 @@ class SearchProviderChain:
             try:
                 await provider.close()
             except Exception:
-                logger.debug("Error closing search provider %s", provider.__class__.__name__, exc_info=True)
+                logger.debug(
+                    "Error closing search provider %s", provider.__class__.__name__, exc_info=True
+                )
 
 
 # Preferred source support (Phase 13)
@@ -710,15 +727,38 @@ def _overlap_words(text: str) -> set[str]:
     return {w for w in words if w not in _RANK_STOP_WORDS and len(w) > 1}
 
 
-class PreferredSite(t.NamedTuple):
+@dataclass(frozen=True)
+class PreferredSite:
     """A site whose answers are favoured when the question fits it."""
 
     domain: str
-    topics: tuple[str, ...]
+    topics: tuple[str, ...] = ()
     pinned_url: str = ""
-    searchable: bool = True
+
+    @property
+    def searchable(self) -> bool:
+        """Whether the site earns extra site: hits (has topics)."""
+        return bool(self.topics)
+
+    @property
+    def is_searchable(self) -> bool:
+        return self.searchable
+
+    @classmethod
+    def from_config(cls, config_source: PreferredSource) -> PreferredSite:
+        """Create a PreferredSite from a config PreferredSource, normalizing the domain."""
+        # Normalize topics: lowercase and strip whitespace
+        normalized_topics = tuple(t.strip().lower() for t in config_source.topics)
+        return cls(
+            domain=normalize_host(config_source.domain),
+            topics=normalized_topics,
+            pinned_url=config_source.pinned_url,
+        )
 
     def is_relevant(self, query: str) -> bool:
+        # If no topics specified, the site is relevant to all queries
+        if not self.topics:
+            return True
         q_words = _overlap_words(query)
         return any(topic.lower() in q_words for topic in self.topics)
 
@@ -996,7 +1036,8 @@ class Searcher:
                             attempt + 1,
                             exc_info=True,
                         )
-                    return []
+                        return []
+                    # Continue to next iteration with widened timelimit
                 except Exception as exc:
                     logger.warning(
                         "ddgs %s search failed: %s: %s",
@@ -1013,7 +1054,19 @@ class Searcher:
             limit = widen_timelimit(limit)
             if self.backoff_s > 0:
                 await asyncio.sleep(self.backoff_s * (attempt + 1))
-        return []
+
+    async def close(self) -> None:
+        """Close provider chain and backup search client."""
+        if self._provider_chain is not None:
+            try:
+                await self._provider_chain.close()
+            except Exception:
+                logger.debug("Error closing search provider chain", exc_info=True)
+        if self.backup is not None:
+            try:
+                await self.backup.close()
+            except Exception:
+                logger.debug("Error closing backup search client", exc_info=True)
 
 
 class FirecrawlSearch:
@@ -1043,9 +1096,7 @@ class FirecrawlSearch:
             await self._client.aclose()
             self._client = None
 
-    async def search(
-        self, query: str, n: int, mode: str | None = None
-    ) -> list[SearchResult]:
+    async def search(self, query: str, n: int, mode: str | None = None) -> list[SearchResult]:
         client = await self._get_client()
         payload: dict[str, t.Any] = {
             "query": query,
