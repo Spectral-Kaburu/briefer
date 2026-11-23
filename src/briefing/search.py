@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from ddgs import DDGS
-from ddgs.exceptions import RatelimitException, TimeoutException
+from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
 
 from briefing.config import PreferredSource
 from briefing.whitelist import normalize_host
@@ -26,7 +26,7 @@ class SearchProvider(t.Protocol):
     """Protocol for search providers. One function: search(query, n, categories)."""
 
     async def search(
-        self, query: str, n: int, categories: list[str] | None = None
+        self, query: str, n: int, categories: list[str] | None = None, mode: str | None = None
     ) -> list[SearchResult]:
         """Return up to `n` normalized SearchResult items."""
         ...
@@ -272,8 +272,41 @@ def parse_age(raw: str) -> datetime | None:
     return None
 
 
+# A query that a news feed cannot answer: an error code, a stack-trace token,
+# a file extension of a file to fetch, or a package-manager or build verb.
+# These are reference questions, so a news cue inside them ("alert", "update",
+# "latest") never means "give me the news" — it means the opposite, as in a TLS
+# tlsv1 alert, a pending apt update, or the latest released version.
+# One editable constant, per SPEC section 4's note on tables over branches.
+_TECHNICAL_RE = re.compile(
+    r"\b(?:[a-z]+\.(?:py|js|ts|java|c|rs|go|rb|php|sql|sh|yaml|json|toml|log|yml))\b"
+    r"|\b(?:error|errors|exception|traceback|stacktrace|panic|segfault|failed|failure|crash)\b"
+    r"|\b(?:HY000|HY\d{4}|ERROR\s+\d+)\b"
+    r"|\b(?:apt|apt-get|dnf|yum|brew|pip|npm|yarn|pnpm|cargo|gem)\b"
+    r"|\b(?:update|upgrade|install|configure|compile|build)\b"
+    r"|\b(?:tlsv1|ssl|https?|tcp|udp|handshake|socket|proxy|firewall)\b"
+    # "the latest release" is software shipping, not a news event; the bare
+    # words already sit in _NEWS_MARKERS, so it has to be recognised before it.
+    r"|\b(?:latest|current|newest|stable)\s+(?:version|release|build|update|patch|edition)\b"
+    r"|\b(?:kubernetes|k8s|docker|nginx|apache|mysql|postgres|redis|linux|ubuntu"
+    r"|windows|macos|aws|azure|gcp|terraform|ansible|jenkins|prometheus|grafana"
+    r"|git|github|gitlab|systemd|openssl)\b",
+    re.IGNORECASE,
+)
+
+
+def looks_technical(query: str) -> bool:
+    """True when the query is a technical question a news feed cannot answer."""
+    return bool(_TECHNICAL_RE.search(query))
+
+
 def detect_mode(query: str) -> str:
     """'news' for a news-style query, 'text' otherwise (SPEC section 5)."""
+    # A technical query is never a news query, whatever its words: a news feed
+    # has no answer for an error code, and `news()` returns "No results found"
+    # for exactly these (probed 2026-11-23: 1 hit vs 7 for the text endpoint).
+    if looks_technical(query):
+        return "text"
     low = f" {query.strip().lower()} "
     return "news" if any(f" {marker} " in low for marker in _NEWS_MARKERS) else "text"
 
@@ -501,7 +534,7 @@ class SearxngProvider:
             self._client = None
 
     async def search(
-        self, query: str, n: int, categories: list[str] | None = None
+        self, query: str, n: int, categories: list[str] | None = None, mode: str | None = None
     ) -> list[SearchResult]:
         """Search SearXNG and return normalized results."""
         client = await self._get_client()
@@ -591,19 +624,31 @@ class DdgProvider:
         """No resources to close - DDGS is used via context manager per search."""
 
     async def search(
-        self, query: str, n: int, categories: list[str] | None = None
+        self, query: str, n: int, categories: list[str] | None = None, mode: str | None = None
     ) -> list[SearchResult]:
         """Search DDG and return normalized results."""
-        # Determine mode from categories or query
-        mode = "news" if categories and "news" in categories else detect_mode(query)
+        # Determine mode: explicit mode > categories > auto-detect
+        if mode is not None:
+            determined_mode = mode
+        elif categories and "news" in categories:
+            determined_mode = "news"
+        else:
+            determined_mode = detect_mode(query)
 
         # Clean query
         cleaned_query = search_query(query)
 
-        for attempt in range(self.max_retries + 1):
+        # Track if we attempted news and got zero results, to fall back to text.
+        # A mode fallback is not a retry: it reuses the same attempt budget.
+        tried_news = False
+        retries_used = 0
+
+        while True:
+            hits = None
             try:
                 with self._factory() as ddgs:
-                    if mode == "news":
+                    if determined_mode == "news":
+                        tried_news = True
                         kwargs = {"region": self.region, "max_results": n}
                         if self.timelimit:
                             kwargs["timelimit"] = self.timelimit
@@ -613,42 +658,85 @@ class DdgProvider:
                         if self.timelimit:
                             kwargs["timelimit"] = self.timelimit
                         hits = ddgs.text(cleaned_query, **kwargs)
-            except (RatelimitException, TimeoutException) as exc:
-                if attempt < self.max_retries:
+            except DDGSException as exc:
+                # If news search returned "No results found", try text search instead.
+                # This is a free retry: it does not consume the timelimit-widening budget.
+                if "No results found" in str(exc) and determined_mode == "news" and tried_news:
+                    logger.info(
+                        "DDG news search returned no results for %r, falling back to text search",
+                        query,
+                    )
+                    determined_mode = "text"
+                    continue
+                tried_news = True
+                # "No results found" with a timelimit set: try widening timelimit and retry
+                if "No results found" in str(exc) and self.timelimit is not None:
+                    if retries_used < self.max_retries:
+                        logger.warning(
+                            "DDG %s search returned no results (%s), retrying wider (timelimit %r)",
+                            determined_mode,
+                            type(exc).__name__,
+                            widen_timelimit(self.timelimit) if self.timelimit else "y",
+                            exc_info=True,
+                        )
+                        self.timelimit = widen_timelimit(self.timelimit)
+                        retries_used += 1
+                        if self.backoff_s > 0:
+                            await asyncio.sleep(self.backoff_s * retries_used)
+                        continue
                     logger.warning(
-                        "DDG %s search rate-limited (%s: %s), retrying wider (timelimit %r)",
-                        mode,
-                        type(exc).__name__,
-                        exc,
-                        widen_timelimit(self.timelimit) if self.timelimit else "y",
+                        "DDG %s search returned no results: the wider retry also failed after %d attempt(s)",
+                        determined_mode,
+                        retries_used + 1,
                         exc_info=True,
                     )
-                    if self.timelimit:
-                        self.timelimit = widen_timelimit(self.timelimit)
-                    if self.backoff_s > 0:
-                        await asyncio.sleep(self.backoff_s * (attempt + 1))
-                    continue
-                else:
+                    return []
+                # Rate limits and timeouts trigger wider retry
+                if isinstance(exc, (RatelimitException, TimeoutException)):
+                    if retries_used < self.max_retries:
+                        logger.warning(
+                            "DDG %s search rate-limited (%s: %s), retrying wider (timelimit %r)",
+                            determined_mode,
+                            type(exc).__name__,
+                            exc,
+                            widen_timelimit(self.timelimit) if self.timelimit else "y",
+                            exc_info=True,
+                        )
+                        if self.timelimit:
+                            self.timelimit = widen_timelimit(self.timelimit)
+                        retries_used += 1
+                        if self.backoff_s > 0:
+                            await asyncio.sleep(self.backoff_s * retries_used)
+                        continue
                     logger.warning(
                         "DDG %s search rate-limited (%s: %s): the wider retry also failed after %d attempt(s)",
-                        mode,
+                        determined_mode,
                         type(exc).__name__,
                         exc,
-                        attempt + 1,
+                        retries_used + 1,
+                        exc_info=True,
+                    )
+                    return []
+                else:
+                    logger.warning(
+                        "DDG %s search failed: %s: %s",
+                        determined_mode,
+                        type(exc).__name__,
+                        exc,
                         exc_info=True,
                     )
                     return []
             except Exception as exc:
                 logger.warning(
                     "DDG %s search failed: %s: %s",
-                    mode,
+                    determined_mode,
                     type(exc).__name__,
                     exc,
                     exc_info=True,
                 )
                 return []
             else:
-                return [SearchResult.from_ddgs(hit, mode) for hit in hits[:n]]
+                return [SearchResult.from_ddgs(hit, determined_mode) for hit in hits[:n]]
         return []
 
 
@@ -663,13 +751,13 @@ class SearchProviderChain:
         self.providers = providers
 
     async def search(
-        self, query: str, n: int, categories: list[str] | None = None
+        self, query: str, n: int, categories: list[str] | None = None, mode: str | None = None
     ) -> list[SearchResult]:
         last_error = None
         for provider in self.providers:
             provider_name = provider.__class__.__name__
             try:
-                results = await provider.search(query, n, categories)
+                results = await provider.search(query, n, categories, mode)
                 if results:
                     logger.info(
                         "Search provider %s returned %d results for %r",
@@ -813,7 +901,7 @@ class Searcher:
         self._factory = ddgs_factory or DDGS
         self.region = region
         self.max_results = max_results
-        self.timelimit = timelimit
+        self._timelimit = timelimit  # Direct assignment to avoid setter during init
         self.backoff_s = backoff_s
         self.max_retries = max_retries
         self.backup = backup
@@ -825,10 +913,28 @@ class Searcher:
         self.preferred_extra = preferred_extra
         self.preferred_max_searches = preferred_max_searches
         self._provider_chain = provider_chain
+        # Propagate timelimit to providers after provider_chain is set
+        if self._provider_chain is not None:
+            for provider in self._provider_chain.providers:
+                if hasattr(provider, "timelimit"):
+                    provider.timelimit = self._timelimit
 
     def mode_for(self, query: str) -> str:
         """Which endpoint this run uses: the forced mode, else auto-detect."""
         return self.mode or detect_mode(query)
+
+    @property
+    def timelimit(self) -> str | None:
+        return self._timelimit
+
+    @timelimit.setter
+    def timelimit(self, value: str | None) -> None:
+        self._timelimit = value
+        # Propagate to DdgProviders in the provider chain
+        if self._provider_chain is not None:
+            for provider in self._provider_chain.providers:
+                if hasattr(provider, "timelimit"):
+                    provider.timelimit = value
 
     async def search(self, query: str) -> list[SearchResult]:
         """Search for `query`, retrying a rate-limited call once wider.
@@ -839,7 +945,9 @@ class Searcher:
         # If provider chain is configured, use it
         if self._provider_chain is not None:
             categories = ["news"] if self.mode_for(query) == "news" else None
-            results = await self._provider_chain.search(query, self.max_results, categories)
+            # Pass the explicit mode if set, otherwise let providers auto-detect
+            mode = self.mode if self.mode is not None else None
+            results = await self._provider_chain.search(query, self.max_results, categories, mode)
 
             # Preferred sources: extra `site:` hits (and any pinned page) for the
             # sites whose topics the question mentions, merged in before ranking so

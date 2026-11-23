@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 import respx
-from ddgs.exceptions import RatelimitException, TimeoutException
+from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
 
 from briefing.fetch.local import FirecrawlSearch
 from briefing.search import (
@@ -160,6 +160,7 @@ def test_news_queries_are_detected(query: str) -> None:
         "how does a lending rate work",
         "difference between fiscal and monetary policy",
         "explain the structure of the senate",
+        "what is the latest version of python",
     ],
 )
 def test_plain_queries_are_detected(query: str) -> None:
@@ -168,6 +169,41 @@ def test_plain_queries_are_detected(query: str) -> None:
 
 def test_detection_is_case_insensitive() -> None:
     assert detect_mode("LATEST flooding") == "news"
+
+
+# --- technical and update queries are not news queries (2026-11-23) ----------
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        # The owner's failing query: "alert" and "TLS" are technical, not news.
+        "ERROR 2026 (HY000): TLS/SSL error: tlsv1 alert internal error",
+        "how do I fix a kubernetes alert",
+        # "update" is a system-administration verb here, not a news cue.
+        "error after apt update",
+        "how do I install a windows update",
+        # "latest" is a version cue, not a news cue.
+        "is 2.5 the latest release",
+        "what is the latest version of python",
+    ],
+)
+def test_technical_and_update_queries_are_text(query: str) -> None:
+    assert detect_mode(query) == "text"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "latest breaking news in kenya",
+        "what happened today in nairobi",
+        "breaking story about the rail strike",
+        "news about the election",
+    ],
+)
+def test_real_news_queries_stay_news(query: str) -> None:
+    """The genuine-news class must not regress to text."""
+    assert detect_mode(query) == "news"
 
 
 def test_detection_needs_a_word_boundary() -> None:
@@ -1127,6 +1163,97 @@ def test_ddg_provider_handles_rate_limit(caplog: pytest.LogCaptureFixture) -> No
 
 
 # --- SearchProviderChain Tests -------------------------------------------------
+
+
+def test_ddg_provider_news_no_results_falls_back_to_text() -> None:
+    """A news query that DDG has no news hits for still gets text hits.
+
+    An owner-reported `ERROR 2026 (HY000): ... tlsv1 alert internal error` was
+    routed to `news()`, answered "No results found", and the run died. Two
+    separate fixes landed: Task 1 (2026-11-23) stops technical queries being
+    news at all, and this fallback covers what remains — a *genuine* news query
+    whose news feed is empty (a local story, or ddgs's throttling) must still
+    answer from `text()` rather than reporting nothing.
+    """
+    fake = FakeDDGSForProvider(results=[TEXT_HIT])
+    calls = {"n": 0}
+
+    def news(query: str, **kwargs: t.Any) -> list[dict[str, t.Any]]:
+        calls["n"] += 1
+        raise DDGSException("No results found.")
+
+    fake.news = news
+    provider = DdgProvider(ddgs_factory=lambda: fake, region="us-en", timelimit="w", backoff_s=0)
+
+    results = asyncio.run(provider.search("latest breaking flooding in Nairobi", n=10))
+
+    assert [r.origin for r in results] == ["text"]
+    assert calls["n"] == 1
+    assert len(fake.calls) == 1  # only the text call
+    assert fake.calls[0]["mode"] == "text"
+
+
+def test_ddg_provider_mode_fallback_does_not_consume_the_retry_budget() -> None:
+    """The news→text fallback is free; the timelimit widening still gets its turn.
+
+    In A/B terms: the fallback consumes an `attempt`, so with `max_retries=1` the
+    wider retry never runs and a query whose narrow window is empty still fails.
+    """
+    fake = FakeDDGSForProvider()
+    timelimits: list[str | None] = []
+
+    def news(query: str, **kwargs: t.Any) -> list[dict[str, t.Any]]:
+        timelimits.append(kwargs.get("timelimit"))
+        raise DDGSException("No results found.")
+
+    def text(query: str, **kwargs: t.Any) -> list[dict[str, t.Any]]:
+        timelimits.append(kwargs.get("timelimit"))
+        if kwargs.get("timelimit") == "w":
+            raise DDGSException("No results found.")
+        return [TEXT_HIT]
+
+    fake.news = news
+    fake.text = text
+    provider = DdgProvider(ddgs_factory=lambda: fake, region="us-en", timelimit="w", backoff_s=0)
+
+    results = asyncio.run(provider.search("what are mach band effects", n=10))
+
+    assert [r.origin for r in results] == ["text"]
+    # news(w) → text(w) fails → widened to m → text(m) succeeds.
+    assert timelimits == ["w", "m"]
+
+
+def test_ddg_provider_respects_an_explicit_mode_over_keyword_detection() -> None:
+    """`mode=` wins over the query's own news words: `--web` means `--web`.
+
+    The word "alert" made `detect_mode` say news; a forced mode must not be
+    overridden by the query's keywords.
+    """
+    fake = FakeDDGSForProvider(results=[TEXT_HIT])
+    provider = DdgProvider(ddgs_factory=lambda: fake, region="us-en")
+
+    results = asyncio.run(
+        provider.search("TLS/SSL error tlsv1 alert internal error", n=10, mode="text")
+    )
+
+    assert [r.origin for r in results] == ["text"]
+    assert len(fake.calls) == 1
+    assert fake.calls[0]["mode"] == "text"
+
+
+def test_searcher_timelimit_reaches_the_provider_chain() -> None:
+    """`--time` must change what every provider is asked, not just the searcher's field."""
+    fake = FakeDDGSForProvider(results=[NEWS_HIT])
+    chain = SearchProviderChain([DdgProvider(ddgs_factory=lambda: fake, region="us-en")])
+    searcher = Searcher(ddgs_factory=lambda: fake, provider_chain=chain, timelimit="w")
+    assert chain.providers[0].timelimit == "w"  # propagated on construction
+
+    searcher.timelimit = "d"  # as `_inquire_command` does for `--time day`
+    asyncio.run(searcher.search("latest flooding"))
+
+    assert searcher.timelimit == "d"
+    assert chain.providers[0].timelimit == "d"  # propagated on assignment
+    assert fake.calls[0]["timelimit"] == "d"
 
 
 def test_provider_chain_uses_first_successful() -> None:
