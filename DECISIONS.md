@@ -548,3 +548,16 @@ recursive generics" shown as the title of a "Python 3.11 release announcement" p
 **Decision (D28):** The DDG Instant Answer adapter will be built but with a conservative threshold: only use results where `AbstractText` is non-empty **and** contains relevant content. The probe table shows 2 of 3 test queries had empty AbstractText, meaning the adapter would often return `[]`. Given the low hit rate observed, **T10.4 remains conditional**: if production data shows <3/10 queries return meaningful results, the adapter will be documented as "probed, not worth it" per SPEC.
 
 **Why build anyway:** Wikipedia and Stack Exchange have higher reliability for encyclopedic questions. DDG Instant Answer serves as a lightweight first attempt but should not be trusted for question-like queries where disambiguation is likely.
+## D29 — 2026-11-24 · Technical queries short-circuit `detect_mode` to `text`
+
+**Context.** A flat word list decided news vs text. The owner's error string put `alert` in a news query, and `news()` answered "No results found", so a working query reported no results. `latest` (1 result vs 7) and `update` (5 vs 7) lose quality the same way. See the probe table in `PROGRESS.md`'s Phase 15 section.
+
+**Decision.** Two ordered rules, not list surgery:
+1. `looks_technical(query) -> bool` (one `re` alternation, eight groups) short-circuits `detect_mode` to `"text"`.
+2. Only when not technical does the existing `_NEWS_MARKERS` list decide.
+
+`alert`, `update` and `latest` **stay** in `_NEWS_MARKERS`: a real "traffic alert" or "news update" must still route to `news`. Ordering does the work; the list is not trimmed. `knowledge/route.py`'s duplicate `NEWS_MARKERS` now runs behind the same signal, so the second copy cannot disagree with the first.
+
+**Accepted loss.** "docker outage today" or an Ubuntu query naming a platform plus a news cue now routes to `text` rather than `news`. Recorded as the smaller loss, and `_TECHNICAL_RE` is one editable constant to trim if real use shows otherwise.
+
+**Rejected.** Deleting `alert`/`update`/`latest` from the markers (would break genuine news), and gating detection behind `search.auto_news_detect` (dead config; owner's call, see PROGRESS.md).

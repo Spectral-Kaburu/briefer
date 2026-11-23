@@ -2697,3 +2697,31 @@ Two things the owner asked for or that the slices surfaced, handled here:
 **Live caveat, not fixed**: `BRIEFING_LIVE=1` runs of the real ddgs tests flake on rate limiting — the same query returns 7 hits, then 0 on an immediate repeat with identical parameters. `search.py:503`'s new zero-results warning names this case ("the ddgs text search returned zero results and no backup is configured") without fixing ddgs's throttling, which is a live-network property, not a code defect. `make check` never runs live tests.
 
 **What the owner must still do**: supply `OPENAI_API_KEY`/`GEMINI_API_KEY` to exercise the model paths (this phase has no key, so all model tests are fakes); keep `BRIEFING_LIVE=1` runs spaced out, or accept the ddgs rate-limit flakes as environmental.
+
+## Phase 15 — `detect_mode` false positives (2026-11-23 → 2026-11-24)
+
+**Why.** The owner's `briefing -a "ERROR 2026 (HY000): TLS/SSL error: tlsv1 alert internal error"` answered "No search results found for your query". The cause was not the ask pipeline and not the network: `detect_mode`'s flat word list read `alert` as a news cue, so the query went to DDG's `news()` endpoint, which returned "No results found" for it. The same class hit "what is the latest version of python" (`latest`, 1 result vs 7) and "how do I install a windows update" (`update`, 5 vs 7).
+
+**Probe table (live `ddgs`, 2026-11-23, cleaned queries, `max_results=10`, `region=us-en`) — the evidence the whole phase rests on:**
+
+| Query | `detect_mode` says | `news()` | `text()` |
+|---|---|---|---|
+| `latest breaking news in kenya` | news | ERR (rate-limited at probe time) | 7 |
+| `what is the latest version of python` | news | 1 | 7 |
+| `ERROR 2026 HY000 TLS SSL error tlsv1 alert internal error` | news | ERR: No results found | 7 |
+| `what are mach band effects in computer graphics` | text | ERR | 7 |
+| `today headlines` | news | 10 | 7 |
+| `how do I install a windows update` | news | 5 | 7 |
+
+**What changed (T15.1, T15.2):** `looks_technical(query) -> bool` in `search.py` (one `re` alternation: error codes, stack-trace tokens, package-manager verbs, network/TLS tokens, file extensions, a version-shaped phrase bounded by `?`, and an infra lexicon) short-circuits `detect_mode` to `text`. `_NEWS_MARKERS` keeps `alert`, `update` and `latest` for the non-technical class. `knowledge/route.py` now consults the same signal instead of its own duplicated `NEWS_MARKERS`, so "What is the latest Python version?" selects Wikipedia again.
+
+**Live observations (three commands, `BRIEFING_STATE_DIR=.smoke-state`):**
+- error query → `text` (verified directly: `mode_for: text`, 7 results, first source `whatismyerror.com`, 3/3 runs) and a reference page (`learn.microsoft.com`) in the UI
+- version query → `text`, first sources `python.en.softonic.com` — reference, not news
+- "latest breaking news in kenya" → `news`, first source `tuko.co.ke`
+
+**Known live flake, not a defect:** the same error query returned "No search results found" on 2 of 4 CLI runs with no code change (36.9s, then 19.9s, then 18.4s after a 38.0s timeout run). Driving `Searcher.search` directly gave 7 results on 3/3 runs. This is ddgs throttling identical requests, the flake already recorded in T14.6. `make check` never runs live tests.
+
+**What the owner must still do:** `search.auto_news_detect` remains dead config — defined at `config.py:39`, printed by `briefing status` (`cli.py:888`), asserted by `test_config.py:31`, documented in `config/briefing.yaml.example` — and read by no code. Deciding whether it should gate `detect_mode` is the owner's call.
+
+**Test counts:** `make check` → 970 passed, 10 deselected (live), ruff clean. 10 new tests: 6 text-class + 4 genuine-news controls in `test_search.py`, 4 news-filter cases in `test_route.py` (one of which replaces an expectation that had pinned the defect).
