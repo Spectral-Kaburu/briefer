@@ -74,9 +74,13 @@ class TestChooseSources:
         assert choose_sources("What is the current python verstion?") == ["WIKI"]
 
     # News-mode filtering tests
-    def test_latest_python_version_no_match(self) -> None:
-        """'latest' triggers news mode, should select nothing."""
-        assert choose_sources("What is the latest Python version?") == []
+    def test_latest_python_version_gets_wikipedia(self) -> None:
+        """'latest' is a version cue, not a news cue: Wikipedia must answer it.
+
+        This expectation was `== []` until 2026-11-23: it pinned `latest` as a
+        news marker, so the question lost the one source that answers it.
+        """
+        assert choose_sources("What is the latest Python version?") == ["WIKI"]
 
     def test_breaking_news_no_match(self) -> None:
         """'breaking' triggers news mode."""
@@ -85,6 +89,23 @@ class TestChooseSources:
     def test_today_news_no_match(self) -> None:
         """'today' triggers news mode."""
         assert choose_sources("What happened today in tech?") == []
+
+    def test_error_query_is_not_suppressed_by_a_news_marker(self) -> None:
+        """An error question that says "alert" must still select Stack Overflow."""
+        assert choose_sources("How do I fix a kubernetes alert?") == ["SO"]
+
+    def test_update_question_is_not_suppressed_by_a_news_marker(self) -> None:
+        """A how-to that says "update" must still select Stack Overflow.
+
+        "What should I do when apt update fails?" carries no developer cue
+        ("how do I" / an error name), so it selects neither — that is the cue
+        layer, not the news filter. The cue is present here.
+        """
+        assert choose_sources("How do I fix an apt update error?") == ["SO"]
+
+    def test_software_question_selecting_neither_still_selects_nothing(self) -> None:
+        """A question with no cue at all selects neither, even when technical."""
+        assert choose_sources("docker") == []
 
     # Tests that should return nothing
     def test_simple_factual_no_match(self) -> None:

@@ -285,9 +285,11 @@ _TECHNICAL_RE = re.compile(
     r"|\b(?:apt|apt-get|dnf|yum|brew|pip|npm|yarn|pnpm|cargo|gem)\b"
     r"|\b(?:update|upgrade|install|configure|compile|build)\b"
     r"|\b(?:tlsv1|ssl|https?|tcp|udp|handshake|socket|proxy|firewall)\b"
-    # "the latest release" is software shipping, not a news event; the bare
-    # words already sit in _NEWS_MARKERS, so it has to be recognised before it.
-    r"|\b(?:latest|current|newest|stable)\s+(?:version|release|build|update|patch|edition)\b"
+    # "the latest release" / "the latest Python version" is software shipping,
+    # not a news event; the bare words already sit in _NEWS_MARKERS, so it has
+    # to be recognised before it. A noun between the two ("latest Python
+    # version") is allowed, and a `?` ends the search so it stops at the clause.
+    r"|\b(?:latest|current|newest|stable)\b[^?]{0,20}?\b(?:version|release|build|patch|edition)\b"
     r"|\b(?:kubernetes|k8s|docker|nginx|apache|mysql|postgres|redis|linux|ubuntu"
     r"|windows|macos|aws|azure|gcp|terraform|ansible|jenkins|prometheus|grafana"
     r"|git|github|gitlab|systemd|openssl)\b",

@@ -6,6 +6,8 @@ the question text. Returns a list of adapter names (source identifiers).
 
 import re
 
+from briefing.search import looks_technical
+
 # Encyclopedic cues: questions about definitions, history, facts
 ENCYCLOPEDIC_PATTERNS = (
     r"\bwhat is",
@@ -45,7 +47,9 @@ DEVELOPER_PATTERNS = (
     r"\bin rust\b",
 )
 
-# News markers (from search.py) - news mode questions should not use knowledge sources
+# News markers (from search.py) - news mode questions should not use knowledge sources.
+# One marker is deliberately absent from here: the search-side `looks_technical`
+# decides first, because "the latest version" and "apt update" are not news.
 NEWS_MARKERS = ("latest", "breaking", "today", "news")
 
 
@@ -68,8 +72,13 @@ def choose_sources(question: str) -> list[str]:
     """
     low = question.lower().strip()
 
-    # News-mode questions: knowledge sources lag the news
-    if any(f" {marker} " in f" {low} " for marker in NEWS_MARKERS):
+    # News-mode questions: knowledge sources lag the news. A technical question
+    # is not news-mode even when it says "latest" or "update" — the latest
+    # released version, a pending apt update — and it lost its Wikipedia answer
+    # here without this check (2026-11-23).
+    if not looks_technical(question) and any(
+        f" {marker} " in f" {low} " for marker in NEWS_MARKERS
+    ):
         return []
 
     sources: list[str] = []
