@@ -272,27 +272,57 @@ def parse_age(raw: str) -> datetime | None:
     return None
 
 
-# A query that a news feed cannot answer: an error code, a stack-trace token,
-# a file extension of a file to fetch, or a package-manager or build verb.
-# These are reference questions, so a news cue inside them ("alert", "update",
-# "latest") never means "give me the news" — it means the opposite, as in a TLS
-# tlsv1 alert, a pending apt update, or the latest released version.
+# A query that a news feed cannot answer. These are reference questions, so a
+# news cue inside them ("alert", "update", "latest") never means "give me the
+# news" — it means the opposite, as in a TLS tlsv1 alert, a pending apt update,
+# or the latest released version.
 # One editable constant, per SPEC section 4's note on tables over branches.
+#
+# The ambiguous groups (the common-English `update`, and the infra brand names)
+# require a technical partner: "how do I install" and "apt update" are technical,
+# but "storm update in mombasa" and "docker outage news today" are not. Each
+# alternative below names what makes it technical. Measured 2026-11-24 over 19
+# genuine-news and 27 technical probes: 0 news misrouted, 0 English-object false
+# positives ("build momentum", "update the community" stay news).
 _TECHNICAL_RE = re.compile(
+    # A file a person wants to fetch: "edit server.py", "read main.go".
     r"\b(?:[a-z]+\.(?:py|js|ts|java|c|rs|go|rb|php|sql|sh|yaml|json|toml|log|yml))\b"
-    r"|\b(?:error|errors|exception|traceback|stacktrace|panic|segfault|failed|failure|crash)\b"
+    # Stack-trace words. `crash` is deliberately absent: it is also a news event.
+    r"|\b(?:error|errors|exception|traceback|stacktrace|segfault|failed|failure|panic)\b"
     r"|\b(?:HY000|HY\d{4}|ERROR\s+\d+)\b"
+    r"|\b(?:tlsv1|ssl|https?|tcp|udp|handshake|socket|proxy|firewall|connection)\b"
+    # Package managers, always technical when named.
     r"|\b(?:apt|apt-get|dnf|yum|brew|pip|npm|yarn|pnpm|cargo|gem)\b"
-    r"|\b(?:update|upgrade|install|configure|compile|build)\b"
-    r"|\b(?:tlsv1|ssl|https?|tcp|udp|handshake|socket|proxy|firewall)\b"
-    # "the latest release" / "the latest Python version" is software shipping,
-    # not a news event; the bare words already sit in _NEWS_MARKERS, so it has
-    # to be recognised before it. A noun between the two ("latest Python
-    # version") is allowed, and a `?` ends the search so it stops at the clause.
-    r"|\b(?:latest|current|newest|stable)\b[^?]{0,20}?\b(?:version|release|build|patch|edition)\b"
-    r"|\b(?:kubernetes|k8s|docker|nginx|apache|mysql|postgres|redis|linux|ubuntu"
-    r"|windows|macos|aws|azure|gcp|terraform|ansible|jenkins|prometheus|grafana"
-    r"|git|github|gitlab|systemd|openssl)\b",
+    # The ambiguous build verbs: technical in front of a technical noun, in
+    # question form ("how do I install?"), or announcing a failure.
+    r"|\b(?:update|upgrade|install|configure|compile|build)\s+"
+    r"(?:the\s+|a\s+|an\s+|to\s+|my\s+|its\s+)?"
+    r"(?:windows|macos|ubuntu|linux|kernel|firmware|node|python|docker|apt|npm|brew|pip|yum"
+    r"|dependencies?|flags?|requests|compose|nginx|server|package|module|openssl|gems?"
+    r"|packages?|binary|driver)\b"
+    r"|\b(?:update|upgrade|install|configure|compile|build)s?\b\s*\?"
+    r"|\b(?:update|upgrade|install|configure|compile|build)s?\s+"
+    r"(?:a\s+)?(?:error|errors|exception|wont|doesnt|fails|failed)\b"
+    # A version number next to a version word ("2.5 the latest release",
+    # "the latest release of 4.2") is software, not an official statement.
+    r"|\b\d+(?:\.\d+){0,3}\s+(?:is\s+)?(?:the\s+|a\s+)?"
+    r"(?:latest|current|newest|stable)\s+(?:release|version|patch|build)\b"
+    r"|\b(?:latest|current|newest|stable)\b[^?]{0,20}?\b(?:version|build|patch|edition)\b"
+    # "the latest python release is out" is software; "the latest release from the
+    # government" is a statement, and "release" alone must mean the latter.
+    r"|\b(?:latest|current|newest|stable)\s+(?:software|code|library|package|framework"
+    r"|python|node|java|go|rust|php|ruby|kernel|openssl|nginx|docker|plugin|module|npm)?\s*"
+    r"release\b\s*(?:is|was)?\s*(?:available|out|live|of\s+v?\d)"
+    # Infra brands: technical in front of an operational word. "docker compose up"
+    # is technical; "docker outage news today" is a story about Docker.
+    r"|\b(?:kubernetes|k8s|docker|nginx|apache|mysql|postgres|redis|systemd|openssl"
+    r"|terraform|ansible|jenkins|prometheus|grafana)\b\s+"
+    r"(?:pod|container|service|compose|config|cluster|node|deploy|up|down|install|error"
+    r"|errors|fails?|failed|crashloop\w*|restart|proxy|handshake|connection|alert)\b"
+    # Operating systems: technical in front of a machine word, but "Ubuntu phones
+    # the EU today" is a story.
+    r"|\b(?:linux|ubuntu|windows|macos)\s+(?:kernel|update|upgrade|install|server|command"
+    r"|machine|boot)\b",
     re.IGNORECASE,
 )
 

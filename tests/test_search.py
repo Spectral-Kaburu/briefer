@@ -28,6 +28,7 @@ from briefing.search import (
     SearxngProvider,
     _rerank_results,
     detect_mode,
+    looks_technical,
     parse_age,
     widen_timelimit,
 )
@@ -204,6 +205,55 @@ def test_technical_and_update_queries_are_text(query: str) -> None:
 def test_real_news_queries_stay_news(query: str) -> None:
     """The genuine-news class must not regress to text."""
     assert detect_mode(query) == "news"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        # A common-English verb is not enough to make a query technical.
+        "news update on the rail strike",
+        "storm update in mombasa",
+        "virus update today",
+        "covid update this morning",
+        # A news event is not a stack trace.
+        "plane crash today",
+        "market crash news today",
+        # A brand in a story is not an operational question.
+        "docker outage news today",
+        "kubernetes company news today",
+        # An official statement is not a software release.
+        "the latest release from the government",
+        "latest news release from the red cross",
+    ],
+)
+def test_news_cues_are_not_technical_false_positives(query: str) -> None:
+    """A news query that merely contains a technical word stays a news query.
+
+    The first cut of `looks_technical` matched bare `update`/`install`/`build`,
+    bare `crash`, and bare brand names, so every one of these lost its recency
+    filter and was answered by the text endpoint instead of the news feed.
+    2026-11-24: found by the whole-branch review, then fixed.
+    """
+    assert looks_technical(query) is False
+    assert detect_mode(query) == "news"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "build momentum after the summit",
+        "update the community on the resumption",
+        "compile a report on the strike",
+        "upgrade the experience",
+    ],
+)
+def test_english_uses_of_the_build_verbs_are_not_technical(query: str) -> None:
+    """The ambiguous verbs need a technical object to mean anything.
+
+    These carry no news cue, so `detect_mode` says `text` for them either way —
+    what matters is that `looks_technical` does not claim them.
+    """
+    assert looks_technical(query) is False
 
 
 def test_detection_needs_a_word_boundary() -> None:
@@ -1198,16 +1248,22 @@ def test_ddg_provider_mode_fallback_does_not_consume_the_retry_budget() -> None:
 
     In A/B terms: the fallback consumes an `attempt`, so with `max_retries=1` the
     wider retry never runs and a query whose narrow window is empty still fails.
+    The recorded sequence is `news(w) → text(w) → text(m)`: the fallback itself
+    takes no retry, so `text(w)` is asked once, widens once, and succeeds.
+
+    The query must be genuinely news-shaped: 2026-11-23's version used
+    "what are mach band effects", which `detect_mode` says `text` for, so
+    `news()` was never called and this test named a path it did not take.
     """
     fake = FakeDDGSForProvider()
-    timelimits: list[str | None] = []
+    calls: list[tuple[str, str | None]] = []
 
     def news(query: str, **kwargs: t.Any) -> list[dict[str, t.Any]]:
-        timelimits.append(kwargs.get("timelimit"))
+        calls.append(("news", kwargs.get("timelimit")))
         raise DDGSException("No results found.")
 
     def text(query: str, **kwargs: t.Any) -> list[dict[str, t.Any]]:
-        timelimits.append(kwargs.get("timelimit"))
+        calls.append(("text", kwargs.get("timelimit")))
         if kwargs.get("timelimit") == "w":
             raise DDGSException("No results found.")
         return [TEXT_HIT]
@@ -1216,10 +1272,35 @@ def test_ddg_provider_mode_fallback_does_not_consume_the_retry_budget() -> None:
     fake.text = text
     provider = DdgProvider(ddgs_factory=lambda: fake, region="us-en", timelimit="w", backoff_s=0)
 
+    results = asyncio.run(provider.search("latest breaking flooding in Nairobi", n=10))
+
+    assert [r.origin for r in results] == ["text"]
+    assert calls == [("news", "w"), ("text", "w"), ("text", "m")]
+
+
+def test_ddg_provider_text_query_widens_timelimit_on_no_results() -> None:
+    """A text query whose narrow window is empty widens it and asks again.
+
+    This is the path the test above also walks through after its fallback; it is
+    separated so each test names only the behaviour it proves.
+    """
+    fake = FakeDDGSForProvider()
+    timelimits: list[str | None] = []
+
+    def text(query: str, **kwargs: t.Any) -> list[dict[str, t.Any]]:
+        timelimits.append(kwargs.get("timelimit"))
+        if kwargs.get("timelimit") == "w":
+            raise DDGSException("No results found.")
+        return [TEXT_HIT]
+
+    fake.text = text
+    provider = DdgProvider(ddgs_factory=lambda: fake, region="us-en", timelimit="w", backoff_s=0)
+
     results = asyncio.run(provider.search("what are mach band effects", n=10))
 
     assert [r.origin for r in results] == ["text"]
-    # news(w) → text(w) fails → widened to m → text(m) succeeds.
+    # text(w) fails → widened to m → text(m) succeeds. `news` is never called:
+    # this query is not news-shaped (recorded by the budget test's shape).
     assert timelimits == ["w", "m"]
 
 

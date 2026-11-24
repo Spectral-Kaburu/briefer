@@ -47,9 +47,11 @@ DEVELOPER_PATTERNS = (
     r"\bin rust\b",
 )
 
-# News markers (from search.py) - news mode questions should not use knowledge sources.
-# One marker is deliberately absent from here: the search-side `looks_technical`
-# decides first, because "the latest version" and "apt update" are not news.
+# News markers (a subset of search.py's) - news mode questions should not use
+# knowledge sources. This list predates 2026-11-23 and is shorter than
+# `search._NEWS_MARKERS` on purpose: the search-side `looks_technical` decides
+# first, so "the latest version" and "apt update" never reach this check at all.
+# If a marker is added there for a technical word, do not add it here too.
 NEWS_MARKERS = ("latest", "breaking", "today", "news")
 
 
