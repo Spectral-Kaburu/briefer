@@ -19,6 +19,7 @@ from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
 
 from briefing.fetch.local import FirecrawlSearch
 from briefing.search import (
+    _NEWS_MARKERS,
     _NO_DATE,
     DdgProvider,
     PreferredSite,
@@ -259,6 +260,90 @@ def test_english_uses_of_the_build_verbs_are_not_technical(query: str) -> None:
 def test_detection_needs_a_word_boundary() -> None:
     """'newest' contains 'news' but is not a news query."""
     assert detect_mode("the newest lending rates") == "text"
+
+
+@pytest.mark.parametrize(
+    ("marker", "punct"),
+    [
+        ("news", ":"),
+        ("news", ","),
+        ("news", "."),
+        ("news", ";"),
+        ("news", "!"),
+        ("latest", ","),
+        ("just in", ":"),
+    ],
+)
+def test_a_marker_survives_punctuation_after_it(marker: str, punct: str) -> None:
+    """A colon, comma, full stop or exclamation mark is not part of the marker.
+
+    "news, the border has reopened" is a news query. Before 2026-11-24 the check
+    was `" news " in " news the "`, which could not see past the comma, so it
+    fell through to the text endpoint and lost the recency filter.
+    """
+    assert detect_mode(f"{marker}{punct} the border has reopened") == "news"
+
+
+# --- every marker must still be able to reach the news endpoint ------------
+
+
+@pytest.mark.parametrize("marker", sorted(_NEWS_MARKERS))
+def test_every_news_marker_can_still_reach_news(marker: str) -> None:
+    """Each marker drives `detect_mode` to news in at least one realistic query.
+
+    This is the test that catches the regression this class already produced
+    once: `update` sat in `_NEWS_MARKERS` while `_TECHNICAL_RE`'s bare verb form
+    claimed every realistic "update" question, so the marker was dead in
+    production while its own test still passed. A marker that no realistic query
+    can reach is a lie in the code, and this test names each one.
+
+    Deliberately not asserted: that a *specific* sentence is news. Only that the
+    marker is not unreachable.
+    """
+    sentences = [
+        # A subject either side of the marker, in both capitalisations.
+        f"{marker} report from nairobi",
+        f"the {marker} announcement yesterday",
+        f"what is the {marker} story",
+        f"latest {marker} in kenya",
+        f"{marker.title()} from the ministry",
+    ]
+    assert any(detect_mode(s) == "news" for s in sentences), (
+        f"news marker {marker!r} is unreachable: every realistic phrasing of it"
+        " classifies as text, so the marker is dead in production"
+    )
+
+
+# --- one representative per marker, pinned as news ------------------------
+
+
+@pytest.mark.parametrize(
+    ("marker", "query"),
+    [
+        ("latest", "latest rainfall in nairobi"),
+        ("breaking", "breaking rain alert in nairobi"),
+        ("news", "rainfall news from the met department"),
+        ("headline", "the main headline in the morning papers"),
+        ("today", "rain in nairobi today"),
+        ("today's", "today's transport plan announced"),
+        ("yesterday", "yesterday the talks collapsed in vienna"),
+        ("this week", "this week the council meets"),
+        ("this month", "this month the census closes"),
+        ("just in", "just in: the border has reopened"),
+        ("developing", "developing situation on the coast road"),
+        ("update", "update on the rail strike in the city"),
+        ("alert", "traffic alert on the highway this morning"),
+        ("this morning", "early rain this morning delayed the trains"),
+    ],
+)
+def test_one_realistic_query_per_marker_is_news(marker: str, query: str) -> None:
+    """The sentence a person would actually type for each marker.
+
+    Paired with the reachability test above: this one pins a *specific* query per
+    marker, so a change that keeps `update` reachable only through a contorted
+    phrasing still fails here.
+    """
+    assert detect_mode(query) == "news", f"expected news for {marker!r}: {query!r}"
 
 
 def test_query_is_trimmed() -> None:

@@ -2725,3 +2725,14 @@ Two things the owner asked for or that the slices surfaced, handled here:
 **What the owner must still do:** `search.auto_news_detect` remains dead config — defined at `config.py:39`, printed by `briefing status` (`cli.py:888`), asserted by `test_config.py:31`, documented in `config/briefing.yaml.example` — and read by no code. Deciding whether it should gate `detect_mode` is the owner's call.
 
 **Test counts:** `make check` → 970 passed, 10 deselected (live), ruff clean. 10 new tests: 6 text-class + 4 genuine-news controls in `test_search.py`, 4 news-filter cases in `test_route.py` (one of which replaces an expectation that had pinned the defect).
+
+### Sharper tests (2026-11-24)
+
+The owner asked for sharper tests after the Phase 15 review findings. Four additions, each one goes red on a different fault than the existing ones:
+
+1. **`test_every_news_marker_can_still_reach_news`** (14 params) — the test that would have caught the Phase 15 defect before it shipped. Each `_NEWS_MARKERS` entry must be reachable from at least one realistic phrasing. `update` sat in the list while the technical verb group claimed every realistic "update" question: the marker was dead in production and its own tests still passed. **Sabotage: re-adding bare `update` as technical fails 7 tests, this one included.**
+2. **`test_one_realistic_query_per_marker_is_news`** (14 params) — pins one specific real sentence per marker, so a marker that stays reachable only through a contorted phrasing still fails.
+3. Suite up from 985 to **1020 passed, 11 deselected**. Two more sabotages confirmed: reverting to the space-only boundary check fails 8; adding ordinary news nouns to the technical lexicon fails 11.
+4. **`test_the_endpoint_we_chose_actually_has_the_answer`** (live) — the differential test. It drives the real `detect_mode` for four queries across both classes, then asks *that* endpoint via DDG and asserts it has hits. Unit tests pin the decision's shape; this pins that the shape is worth having. Passes live against real DDG for all four.
+
+**A real, pre-existing defect these tests found on their first run:** a news marker followed by `:` `,` `.` `;` or `!` did not match, because the check was `" news " in " news the "`. So "news, the border has reopened" and "just in: the border has reopened" routed to `text` and silently lost the recency filter. `search.py` now uses `_NEWS_MARKER_RE` (a `\b`-bounded alternation built from the same constant), so punctuation after a marker no longer defeats it. Caught by test 2, fixed before the tests were ever green.

@@ -352,3 +352,63 @@ async def test_ask_mode_knowledge_sources_integration() -> None:
 
     # At least one Wikipedia source should be present
     assert len(wiki_sources) >= 1, f"no Wikipedia source found in {result.sources}"
+
+
+@requires_live
+@pytest.mark.live
+@pytest.mark.asyncio
+async def test_the_endpoint_we_chose_actually_has_the_answer() -> None:
+    """The mode decision is judged by which endpoint can answer, not by its words.
+
+    A technical query routed to `news()` gets "No results found" from DDG even
+    though `text()` has the answer, and a news-cue query routed to `text()`
+    loses the recency filter that makes the answer fresh. This test drives the
+    real decision for both classes and asserts the endpoint it picked has hits.
+
+    It is a live test, not a unit test, because the property under test is a
+    fact about DDG's two endpoints, not about our code. Every unit test above
+    pins the decision's *shape*; this one pins that the shape is worth having.
+    """
+    from ddgs import DDGS
+
+    from briefing.search import detect_mode, looks_technical, search_query
+
+    # (query, the mode our decision should pick, why this pair)
+    CASES = (
+        (
+            # The owner's failing query: "alert" is a TLS alert, not a news cue.
+            "ERROR 2026 (HY000): TLS/SSL error: tlsv1 alert internal error",
+            "text",
+        ),
+        ("what is the latest version of python", "text"),
+        ("latest breaking news in kenya", "news"),
+        ("update on the rail strike in the city", "news"),
+    )
+
+    failures = []
+    with DDGS() as ddgs:
+
+        async def hits_for(mode: str, query: str) -> int:
+            cleaned = search_query(query)
+            call = ddgs.news if mode == "news" else ddgs.text
+            try:
+                return len(list(call(cleaned, region="us-en", max_results=10)))
+            except Exception:  # noqa: BLE001 - a rate limit is not a failure
+                return -1
+
+        for query, expected in CASES:
+            chosen = detect_mode(query)
+            if chosen != expected:
+                failures.append(
+                    f"{query!r}: expected {expected}, decision chose {chosen} "
+                    f"(looks_technical={looks_technical(query)})"
+                )
+                continue
+            got = await hits_for(chosen, query)
+            if got == -1:
+                # Rate limited or timed out: skip this query, it proves nothing.
+                continue
+            if got == 0:
+                failures.append(f"{query!r}: {chosen}() returned no hits at all")
+
+    assert not failures, "\n".join(failures)

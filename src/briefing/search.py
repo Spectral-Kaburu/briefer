@@ -332,6 +332,19 @@ def looks_technical(query: str) -> bool:
     return bool(_TECHNICAL_RE.search(query))
 
 
+# A marker ends at a word boundary, not at a space: "news, the border has
+# reopened" is a news query, and so is "just in:" the colon is punctuation, not
+# part of the query's grammar. Pre-space matching (" news " in " news the ")
+# could not see past a comma, a full stop, an exclamation mark or a colon, so
+# those queries silently fell through to the text endpoint and lost the recency
+# filter the marker exists to request (found 2026-11-24 by
+# test_one_realistic_query_per_marker_is_news).
+_NEWS_MARKER_RE = re.compile(
+    rf"\b(?:{'|'.join(re.escape(m) for m in _NEWS_MARKERS)})\b",
+    re.IGNORECASE,
+)
+
+
 def detect_mode(query: str) -> str:
     """'news' for a news-style query, 'text' otherwise (SPEC section 5)."""
     # A technical query is never a news query, whatever its words: a news feed
@@ -339,8 +352,7 @@ def detect_mode(query: str) -> str:
     # for exactly these (probed 2026-11-23: 1 hit vs 7 for the text endpoint).
     if looks_technical(query):
         return "text"
-    low = f" {query.strip().lower()} "
-    return "news" if any(f" {marker} " in low for marker in _NEWS_MARKERS) else "text"
+    return "news" if _NEWS_MARKER_RE.search(query.strip()) else "text"
 
 
 def widen_timelimit(limit: str | None) -> str | None:
