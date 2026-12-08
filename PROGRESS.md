@@ -2736,3 +2736,9 @@ The owner asked for sharper tests after the Phase 15 review findings. Four addit
 4. **`test_the_endpoint_we_chose_actually_has_the_answer`** (live) — the differential test. It drives the real `detect_mode` for four queries across both classes, then asks *that* endpoint via DDG and asserts it has hits. Unit tests pin the decision's shape; this pins that the shape is worth having. Passes live against real DDG for all four.
 
 **A real, pre-existing defect these tests found on their first run:** a news marker followed by `:` `,` `.` `;` or `!` did not match, because the check was `" news " in " news the "`. So "news, the border has reopened" and "just in: the border has reopened" routed to `text` and silently lost the recency filter. `search.py` now uses `_NEWS_MARKER_RE` (a `\b`-bounded alternation built from the same constant), so punctuation after a marker no longer defeats it. Caught by test 2, fixed before the tests were ever green.
+
+## Review follow-up — shorthand and rendering (2026-12-08)
+
+Fixed all six findings from the uncommitted-change review: every source card now renders exactly once (including WIKI/SO and callback-less `UI.show()`), shorthand-only group options fail cleanly before subcommands instead of being ignored, legacy warnings reach the footer regardless of error class, legacy method names/values normalize case-insensitively while unknown values raise `ValueError`, plain footers emit no ANSI styling, and the completion-order test now asserts callback order.
+
+Verification: 275 affected tests passed; each fix went red under sabotage and green after restoration; full non-live suite **1036 passed, 11 deselected**; formatting clean (**83 files**); changed-file ruff checks passed. Full `make check` remains blocked before pytest by unrelated working-tree executable-bit drift (`EXE002`, mode `674` on many untouched files versus tracked `100644`); those unrelated modes were left unchanged.
