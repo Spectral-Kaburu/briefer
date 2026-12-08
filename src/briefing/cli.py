@@ -503,6 +503,23 @@ app = typer.Typer(
     rich_markup_mode=None,
 )
 
+_SHORTHAND_OPTION_FLAGS = (
+    ("results", "--results"),
+    ("time", "--time"),
+    ("news", "--news/--no-news"),
+    ("web", "--web/--no-web"),
+    ("llm", "--llm"),
+    ("synth", "--synth"),
+    ("no_api", "--no-api"),
+    ("json_out", "--json"),
+    ("plain", "--plain/--no-plain"),
+    ("verbose", "--verbose"),
+    ("config", "--config"),
+    ("pages", "--pages"),
+    ("no_knowledge", "--no-knowledge"),
+    ("deadline", "--deadline"),
+)
+
 # `-n` is SPEC section 3's short flag for `--results`; `-r` is reserved for the
 # `research` shorthand on the group, and `-a` is reserved for the `ask` shorthand.
 # Typer rejects a duplicate short option.
@@ -512,16 +529,37 @@ app = typer.Typer(
 @app.callback(invoke_without_command=True)
 def main(
     ctx: typer.Context,
+    # Research shorthand options
     research: str | None = typer.Option(
         None, "-r", "--research", metavar="QUERY", help="Shorthand for `briefing research`."
     ),
+    results: int | None = typer.Option(None, "-n", "--results", help="How many results to fetch."),
+    time: str | None = typer.Option(None, "--time", help="Recency window: day, week, month, any."),
+    news: bool = typer.Option(
+        False, "--news/--no-news", help="Force news search instead of auto-detect."
+    ),
+    web: bool = typer.Option(
+        False, "--web/--no-web", help="Force web search instead of auto-detect."
+    ),
+    llm: bool = typer.Option(
+        False,
+        "--llm",
+        help="Abstractive summaries via LLM (OpenAI or Gemini), instead of extractive.",
+    ),
+    synth: bool = typer.Option(False, "--synth", help="One overall answer from all summaries."),
+    no_api: bool = typer.Option(False, "--no-api", help="Never call the Firecrawl API."),
+    json_out: bool = typer.Option(False, "--json", help="Emit the report as JSON."),
+    plain: bool | None = typer.Option(None, "--plain/--no-plain", help="Plain text, no color."),
+    verbose: bool = typer.Option(False, "--verbose", help="Log each decision to stderr."),
+    config: str | None = typer.Option(None, "--config", help="Path to a briefing.yaml to load."),
+    # Ask shorthand options
     ask_query: str | None = typer.Option(
         None, "-a", "--ask", "--instant", metavar="QUERY", help="Shorthand for `briefing ask`."
     ),
+    pages: int = typer.Option(3, "--pages", help="Maximum number of pages to fetch."),
+    # time, news, web, no_api already defined above (shared)
     no_knowledge: bool = typer.Option(
-        False,
-        "--no-knowledge",
-        help="Disable knowledge source adapters (Wikipedia, Stack Exchange).",
+        False, "--no-knowledge", help="Disable knowledge source adapters."
     ),
     deadline: float | None = typer.Option(
         None, "--deadline", help="Override the deadline from config (seconds)."
@@ -541,15 +579,48 @@ def main(
                 "Cannot use -r/--research shorthand with 'briefing research' subcommand.",
                 "Use either -r 'question' or 'briefing research question', not both.",
             )
+        misplaced = [
+            flag
+            for name, flag in _SHORTHAND_OPTION_FLAGS
+            if ctx.get_parameter_source(name).name != "DEFAULT"
+        ]
+        if misplaced:
+            _fail(
+                f"{', '.join(misplaced)} cannot be used before '{ctx.invoked_subcommand}'.",
+                "Use -r/-a shorthand, or put supported options after the subcommand.",
+            )
 
     if research is not None:
-        # No options: SPEC section 3's shorthand takes a query and nothing else.
-        # Extra flags belong to `briefing research`, which is the same operation.
-        _research(research)
+        _research(
+            research,
+            results=results,
+            time=time,
+            news=news,
+            web=web,
+            no_api=no_api,
+            json_out=json_out,
+            plain=plain,
+            config=config,
+            verbose=verbose,
+            llm=llm,
+            synth=synth,
+        )
         raise typer.Exit()
     if ask_query is not None:
-        # Ask mode shorthand: -a, --ask, or --instant
-        _ask(ask_query, no_knowledge=no_knowledge, deadline=deadline)
+        _ask(
+            ask_query,
+            pages=pages,
+            time=time,
+            news=news,
+            web=web,
+            no_api=no_api,
+            no_knowledge=no_knowledge,
+            json_out=json_out,
+            plain=plain,
+            verbose=verbose,
+            config=config,
+            deadline=deadline,
+        )
         raise typer.Exit()
     if ctx.invoked_subcommand is None:
         # `no_args_is_help` handles a bare `briefing`; reaching here means the
