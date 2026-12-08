@@ -166,6 +166,14 @@ class EvidenceSource:
         """From the legacy `(n, title, url, domain, method, text[, license, author, snippet])`."""
         n, title, url, domain, method, text, *rest = values
         lic, author, snippet = (list(rest) + ["", "", ""])[:3]
+        if isinstance(method, str):
+            try:
+                method = Method[method.upper()]
+            except KeyError:
+                try:
+                    method = Method(method.lower())
+                except ValueError:
+                    raise ValueError(f"Unknown evidence method: {method!r}") from None
         return cls(
             number=n,
             source=title,
@@ -1069,6 +1077,8 @@ async def inquire(
     evidence: list[EvidenceSource] = [
         _passage_to_evidence(passage, number) for number, passage in enumerate(knowledge, 1)
     ]
+    for source in evidence:
+        _notify(on_source, source)
     whitelist_before = _whitelisted(whitelist)
 
     # 3. Read every page in parallel; show what is ready at the soft deadline.
