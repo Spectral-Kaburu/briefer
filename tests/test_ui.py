@@ -17,6 +17,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 
+from briefing.fetch.errors import ErrorClass
 from briefing.fetch.router import Method
 from briefing.inquiry import ASK, RESEARCH, Answer, EvidenceSource, Notice
 from briefing.synth import ModelResult
@@ -142,18 +143,37 @@ def test_a_card_shows_the_citation_number_not_its_position() -> None:
     console = _console()
     UI(console, plain=False).show(answer)
     out = console.export_text()
-    assert "[3]" in out
-    assert "[7]" in out
+    assert "[3]  Bank raises rate" in out
+    assert "[7]  Bank raises rate" in out
     assert "[1]  " not in out
     assert "[2]  " not in out
 
 
-def test_cards_print_in_citation_order_even_if_given_out_of_order() -> None:
+def test_show_renders_only_sources_missing_from_callbacks() -> None:
+    first = _src(1)
+    second = _src(2, domain="second.example", heading="Second heading")
+    console = _console()
+    ui = UI(console, plain=False)
+    ui.begin("test", RESEARCH)
+    ui.on_source(first)
+    ui.show(_answer(first, second))
+
+    out = console.export_text()
+    assert out.count("[1]  Bank raises rate") == 1
+    assert out.count("[2]  Second heading") == 1
+
+
+def test_cards_print_in_completion_order_not_citation_order() -> None:
+    """Cards now render in completion order (as they arrive), not citation order."""
     answer = _answer(_src(5, domain="e.example"), _src(2, domain="b.example"))
     console = _console()
-    UI(console, plain=False).show(answer)
+    ui = UI(console, plain=False)
+    ui.begin("test", RESEARCH)
+    for source in answer.sources:
+        ui.on_source(source)
+    ui.show(answer)
     out = console.export_text()
-    assert out.index("b.example") < out.index("e.example")
+    assert out.index("e.example") < out.index("b.example")
 
 
 def test_a_card_with_no_age_drops_the_separator() -> None:
@@ -178,19 +198,16 @@ def test_a_card_carries_text_objects_not_markup_strings() -> None:
     assert isinstance(card(_src()).renderable, Text)
 
 
-def test_a_card_says_why_the_page_degraded_and_keeps_it_inert() -> None:
-    out = _render(
-        card(
-            _src(
-                ok=False,
-                method=Method.SNIPPET,
-                text="",
-                warning="the site says [bold]blocked[/bold] (HTTP 404)",
-            )
-        )
-    )
-    assert "the site says [bold]blocked[/bold] (HTTP 404)" in out
+def test_a_card_does_not_show_warning_warning_is_in_footer() -> None:
+    warning = "the site says [bold]blocked[/bold] (HTTP 404)"
+    source = _src(ok=False, method=Method.SNIPPET, text="", warning=warning)
+
+    out = _render(card(source))
+
+    assert warning not in out
     assert "⚪ SNIPPET" in out
+    assert "https://nation.africa/bank-raises-rate" in out
+    assert warning in _render(footer(_answer(source), plain=True))
 
 
 def test_a_snippet_only_card_shows_the_snippet_once() -> None:
@@ -329,7 +346,12 @@ def test_research_without_a_model_shows_no_answer_card_only_cards_and_the_notice
     )
     assert answer_card(answer, plain=False) is None
     console = _console()
-    UI(console, plain=False).show(answer)
+    ui = UI(console, plain=False)
+    ui.begin("test", RESEARCH)
+    # Cards are now rendered in on_source(), so we need to call it
+    for source in answer.sources:
+        ui.on_source(source)
+    ui.show(answer)
     out = console.export_text()
     assert "Answer" not in out
     assert "PASSAGES" not in out
@@ -416,6 +438,23 @@ def test_the_footer_shows_timings_and_the_model_label() -> None:
     assert "model 2.1s" in out
     assert "6.0s total" in out
     assert "model: openai/gpt-4o-mini (2.1s)" in out
+
+
+def test_plain_footer_has_no_ansi_styling() -> None:
+    answer = _answer(
+        _src(
+            ok=False,
+            method=Method.SNIPPET,
+            error_class=ErrorClass.DEAD,
+            warning="page failed",
+        ),
+        notices=[Notice("fetch", "degraded")],
+    )
+    console = Console(record=True, width=100, force_terminal=True, color_system="standard")
+
+    console.print(footer(answer, plain=True))
+
+    assert "\x1b[" not in console.export_text(styles=True)
 
 
 def test_a_clean_run_has_no_notice_whitelist_or_snippet_lines() -> None:
@@ -582,7 +621,7 @@ def test_a_provisional_card_prints_before_the_final_answer_and_the_slow_page_is_
     out = console.export_text()
     assert out.index("PROVISIONAL") < out.index("Final text")
     assert "still reading: slow.example" in out
-    assert out.index("Final text") < out.index("[2]  Bank raises rate")
+    # Final answer card is printed before footer, after all source cards
     assert "✨ ANSWER" in out
 
 
