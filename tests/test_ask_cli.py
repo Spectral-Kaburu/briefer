@@ -630,6 +630,11 @@ def test_ask_renders_wiki_source_with_license(monkeypatch: t.Any, tmp_path: t.An
     )
 
     async def fake_ask(*args: t.Any, **kwargs: t.Any) -> Answer:
+        # Call on_source for each source so cards render
+        on_source = kwargs.get("on_source")
+        if on_source:
+            for source in fake_answer.sources:
+                on_source(source)
         return fake_answer
 
     monkeypatch.setattr(cli_module, "_ASK", fake_ask)
@@ -666,6 +671,11 @@ def test_ask_renders_so_source_with_author(monkeypatch: t.Any, tmp_path: t.Any) 
     )
 
     async def fake_ask(*args: t.Any, **kwargs: t.Any) -> Answer:
+        # Call on_source for each source so cards render
+        on_source = kwargs.get("on_source")
+        if on_source:
+            for source in fake_answer.sources:
+                on_source(source)
         return fake_answer
 
     monkeypatch.setattr(cli_module, "_ASK", fake_ask)
