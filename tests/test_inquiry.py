@@ -926,6 +926,31 @@ async def test_cancelling_the_run_leaves_nothing_behind() -> None:
 
 
 @pytest.mark.asyncio
+async def test_knowledge_sources_are_emitted_to_the_display() -> None:
+    emitted: list[EvidenceSource] = []
+
+    answer = await inquire(
+        profile=ASK,
+        query="what is python",
+        search=Search(hits(1)),
+        fetch=Fetch(),
+        extract=Extract(),
+        model=None,
+        knowledge_adapters=[Adapter()],
+        on_source=emitted.append,
+    )
+
+    assert [(s.number, s.method) for s in answer.sources] == [
+        (1, Method.WIKI),
+        (2, Method.LOCAL),
+    ]
+    assert [(s.number, s.method) for s in emitted] == [
+        (1, Method.WIKI),
+        (2, Method.LOCAL),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_page_past_its_timeout_degrades_to_its_snippet_with_a_warning() -> None:
     """Per-page timeout: the page loses its body, keeps its snippet, says why."""
     results = [
@@ -1887,6 +1912,31 @@ def test_the_answer_accepts_legacy_tuples_of_both_shapes() -> None:
     assert answer.sources[0].snippet == ""
     assert answer.sources[1].snippet == "snippet"
     assert answer.sources[1].as_tuple() == nine
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("local", Method.LOCAL),
+        ("ApI", Method.API),
+        ("snippet", Method.SNIPPET),
+        ("wiki", Method.WIKI),
+        ("so", Method.SO),
+        ("ddga", Method.DDGA),
+    ],
+)
+def test_legacy_method_values_are_normalized(raw: str, expected: Method) -> None:
+    source = EvidenceSource.from_tuple((1, "T", "https://x.example", "x.example", raw, "text"))
+
+    assert source.method is expected
+    assert source.as_tuple()[4] == expected.name
+
+
+def test_an_unknown_legacy_method_is_rejected() -> None:
+    with pytest.raises(ValueError, match="unknown-method"):
+        EvidenceSource.from_tuple(
+            (1, "T", "https://x.example", "x.example", "unknown-method", "text")
+        )
 
 
 def test_as_dict_keeps_the_old_keys_and_adds_the_diagnostics() -> None:
