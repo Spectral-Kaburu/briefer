@@ -16,6 +16,7 @@ import typing as t
 from datetime import datetime
 from pathlib import Path
 
+import pytest
 import respx
 from ddgs.exceptions import TimeoutException
 from typer.testing import CliRunner
@@ -73,6 +74,15 @@ class FakeInquiry:
 
         async def _inquiry(**kwargs: t.Any) -> Answer:
             cls.calls.append(kwargs)
+            # Call on_source callbacks with the answer's sources so cards render
+            on_source = kwargs.get("on_source")
+            if on_source:
+                for source in cls.answer.sources:
+                    on_source(source)
+            # Call on_partial if present
+            on_partial = kwargs.get("on_partial")
+            if on_partial:
+                on_partial(cls.answer)
             return cls.answer
 
         return _inquiry
@@ -380,6 +390,31 @@ def test_a_colored_run_keeps_the_emoji_badge(monkeypatch: t.Any) -> None:
     result = runner.invoke(app, ["-r", "latest news in kenya"])
     assert "🟢" in result.stdout
     assert "LOCAL" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("options", "command"),
+    [
+        (["--no-api"], "research"),
+        (["--json"], "ask"),
+        (["--config", "chosen.yaml"], "research"),
+        (["--pages", "3"], "ask"),
+        (["--no-news"], "research"),
+        (["--no-knowledge"], "ask"),
+    ],
+)
+def test_shorthand_options_are_rejected_before_a_subcommand(
+    options: list[str], command: str, monkeypatch: t.Any
+) -> None:
+    called: list[str] = []
+    monkeypatch.setattr(cli_module, "_research", lambda *a, **k: called.append("research"))
+    monkeypatch.setattr(cli_module, "_ask", lambda *a, **k: called.append("ask"))
+
+    result = runner.invoke(app, [*options, command, "q"])
+
+    assert result.exit_code == 1
+    assert "after the subcommand" in result.stderr
+    assert called == []
 
 
 # --- flags reach the pipeline ---------------------------------------------
