@@ -167,10 +167,6 @@ def card(source: EvidenceSource, *, plain: bool = False) -> Panel:
         meta.append(f" · {_one_line(source.age)}", "dim")
 
     details: list[Text] = []
-    # Why this page degraded. `Text` holds it verbatim, so a reason quoted from the
-    # target's own response body stays inert.
-    if source.warning:
-        details.append(Text(_clean(source.warning), "yellow"))
     if source.license:
         details.append(Text(_one_line(source.license), "cyan"))
     if source.author:
@@ -283,35 +279,54 @@ def _stats_line(answer: Answer) -> str:
     return " · ".join(parts)
 
 
-def _model_line(answer: Answer) -> str | None:
-    """Which model answered, or why it did not. None when no model was involved.
-
-    A failed model's reason is normally also a `Notice`; it is not printed twice.
-    """
+def _model_line(answer: Answer, *, plain: bool = False) -> Text | None:
+    """Which model answered, or why it did not. None when no model was involved."""
     model = answer.model
     if model is None:
         return None
     problem = model.problem()
     if problem is None:
         elapsed = f" ({model.elapsed_s:.1f}s)" if model.elapsed_s else ""
-        return f"model: {_one_line(model.label) or 'unknown'}{elapsed}"
+        label = _one_line(model.label) or "unknown"
+        if plain:
+            return Text(f"model: {label}{elapsed}")
+        return Text.assemble(
+            ("model: ", "dim"),
+            (label, "bold green"),
+            (elapsed, "dim"),
+        )
     if any(n.stage == "model" and problem in n.message for n in answer.notices):
         return None
-    return f"model: {_one_line(problem)}"
+    problem_text = _one_line(problem)
+    if plain:
+        return Text(f"model: {problem_text}")
+    return Text.assemble(("model: ", "dim"), (problem_text, "yellow"))
 
 
 def footer(answer: Answer, *, plain: bool = False) -> Panel:
     """The footer: one stats line, the model line, then every notice on its own line."""
-    lines = [Text(_stats_line(answer), "dim")]
-    model_line = _model_line(answer)
+    lines = [Text(_stats_line(answer), "" if plain else "dim")]
+    model_line = _model_line(answer, plain=plain)
     if model_line:
-        lines.append(Text(model_line, "dim"))
+        lines.append(model_line)
+
+    # Collect unique source warnings, including those from legacy OK-classified sources.
+    seen_errors: set[str] = set()
+    for source in answer.sources:
+        if source.warning:
+            err = _clean(source.warning)
+            if err not in seen_errors:
+                seen_errors.add(err)
+                lines.append(Text(f"  ✗ {err}", "" if plain else "red"))
+
     notices: list[Notice] = list(answer.notices)
     if not notices:
         # Warnings built without notices (older callers) still must not vanish.
         notices = [Notice("note", w) for w in answer.warnings]
     for notice in notices:
-        lines.append(Text(f"{_one_line(notice.stage)}: {_one_line(notice.message)}", "yellow"))
+        message = f"{_one_line(notice.stage)}: {_one_line(notice.message)}"
+        lines.append(Text(message, "" if plain else "yellow"))
+
     return Panel(Text("\n").join(lines), box=box.SIMPLE, expand=True)
 
 
@@ -343,6 +358,7 @@ class UI:
         self._status = ""
         self._total = 0
         self._done = 0
+        self._rendered_sources: set[int] = set()
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -356,6 +372,7 @@ class UI:
         """Print the header and open the live progress block."""
         self.console.print(header(query, profile, mode, self.window, plain=self.plain))
         self._lines, self._status, self._total, self._done = [], "", 0, 0
+        self._rendered_sources.clear()
         # A plain run is a log: the progress lines are the only record of what was
         # fetched, so they must survive instead of being erased on stop.
         self._live = Live(console=self.console, auto_refresh=False, transient=not self.plain)
@@ -393,7 +410,13 @@ class UI:
         self._refresh()
 
     def on_source(self, source: EvidenceSource) -> None:
-        """`inquire(on_source=...)`: one finished page becomes one progress line."""
+        """`inquire(on_source=...)`: one finished page becomes a source card."""
+        # Render each source card immediately, at most once per citation number.
+        if source.number in self._rendered_sources:
+            return
+        self.console.print(card(source, plain=self.plain))
+        self._rendered_sources.add(source.number)
+        # Also keep minimal progress indicator in live block
         line = Text()
         line.append("✔ " if source.ok else "⚠ ", "bold")
         line.append(badge(_method(source), source.ok, plain=self.plain))
@@ -420,14 +443,15 @@ class UI:
                 self.console.print(Text(f"{notice}", "yellow"))
 
     def show(self, answer: Answer) -> None:
-        """Close the live block, then print the answer card, a card per source, the footer."""
+        """Close the live block, then print the answer, missing source cards and footer."""
         self.close()
         shown = answer_card(answer, plain=self.plain)
         if shown is not None:
             self.console.print(shown)
-        # Every source gets a card, even a bare link: it is what `[n]` points at.
         for source in sorted(answer.sources, key=lambda s: s.number):
-            self.console.print(card(source, plain=self.plain))
+            if source.number not in self._rendered_sources:
+                self.console.print(card(source, plain=self.plain))
+                self._rendered_sources.add(source.number)
         self.console.print(footer(answer, plain=self.plain))
 
     def _refresh(self) -> None:
