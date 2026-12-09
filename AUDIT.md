@@ -120,3 +120,16 @@ All Round 1 findings verified and fixed. Round 2 audit of fixed code found no ne
 3. A-006: Cancelled tasks not awaited - resource leak warning
 
 **Not checked:** No P3 findings in scope. All core slices audited.
+
+## Review follow-up fixes (2026-12-08)
+
+| ID | Severity | Where | Status | Regression proof and sabotage |
+|---|---|---|---|---|
+| R-001 | Blocker | `ui.py`, `inquiry.py` source rendering | fixed | `test_show_renders_only_sources_missing_from_callbacks` and `test_knowledge_sources_are_emitted_to_the_display` fail with either rendering mechanism removed; pass restored |
+| R-002 | Blocker | `cli.py` grouped shorthand options | fixed | Six parametrized misplaced-option cases fail with the guard disabled; pass restored |
+| R-003 | Major | `ui.py` legacy source warnings | fixed | `test_a_card_does_not_show_warning_warning_is_in_footer` fails with the `ErrorClass.OK` filter restored; passes without it |
+| R-004 | Major | `inquiry.py` legacy method conversion | fixed | Lowercase/mixed-case and unknown-method tests fail with the silent `SNIPPET` fallback; pass with normalization and `ValueError` |
+| R-005 | Minor | `ui.py` plain footer styling | fixed | `test_plain_footer_has_no_ansi_styling` fails when `plain` is ignored; passes restored |
+| R-006 | Minor | `test_ui.py` completion-order assertion | fixed | Assertion fails against citation-ordered fallback rendering and passes with immediate callback rendering |
+
+Sibling check: all grouped shorthand-only options share one guard; `UI.show()` covers sources that miss callbacks, including exceptional fetch fallbacks; both knowledge and web evidence use the same display callback path. Full non-live verification: **1036 passed, 11 deselected**.
